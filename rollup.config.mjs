@@ -15,7 +15,7 @@ export default {
       tsconfig: "./tsconfig.json",
       declaration: true,
       declarationDir: "dist",
-      exclude: ["src/**/*.test.ts"],
+      exclude: ["src/**/*.test.ts", "packages/**", "tests/**"],
     }),
   ],
 };

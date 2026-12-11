@@ -6,8 +6,20 @@
   "module": "dist/my-library.esm.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build": "rollup -c"
+    "build": "rollup -c",
+    "build:workspaces": "tsc -b packages/sdk packages/ai-sdk",
+    "typecheck:workspaces": "tsc -b --noEmit packages/sdk packages/ai-sdk",
+    "lint:workspaces": "node scripts/lint.mjs",
+    "test:legacy": "jest",
+    "test:unit": "node --test tests/sdk.unit.test.mjs tests/predictions.unit.test.mjs tests/ai-sdk.unit.test.mjs",
+    "test:contract": "node --test tests/contract.openapi.test.mjs tests/negative-control.test.mjs",
+    "test:perf": "node --test tests/perf.overhead.test.mjs",
+    "test:workspaces": "npm run build:workspaces && npm run typecheck:workspaces && npm run lint:workspaces && npm run test:unit && npm run test:contract && npm run test:perf",
+    "test": "npm run test:legacy && npm run test:workspaces"
   },
+  "workspaces": [
+    "packages/*"
+  ],
   "author": "Aykes",
   "license": "MIT",
   "devDependencies": {

@@ -1,6 +1,15 @@
-# FlyMyAI SDK
+# FlyMyAI SDK (`flymyai-js-client` & TypeScript Monorepo)
 
-This repository contains the FlyMyAI SDK, a TypeScript library for interacting with the FlyMyAI API. It provides functionality for making predictions, streaming responses.
+> **Looking for Serverless Agents, Instant MCP tools, or Vercel AI SDK / Next.js adapters?**
+> This repository also contains the modular workspace packages:
+> - [`@flymyai/sdk`](./packages/sdk/README.md) - Zero-dependency TypeScript SDK for Agents, Deployments, Compilations, Instant MCP tools, and Model Predictions.
+> - [`@flymyai/ai-sdk`](./packages/ai-sdk/README.md) - Vercel AI SDK (v4/v5/v6), Next.js App Router (`@flymyai/ai-sdk/next`), and 0%-markup Model Gateway adapters.
+>
+> The root package documented below is **`flymyai-js-client`** (`0.3.0`), preserved unchanged for existing consumers.
+
+---
+
+This repository contains the FlyMyAI SDK, a TypeScript library for interacting with the FlyMyAI API. It provides functionality for making predictions and streaming responses.
 
 ## Installation
 
@@ -30,7 +39,7 @@ const client = new FlyMyAI({ apiKey: "YOUR_API_KEY" });
 
 ### Making Predictions
 
-You can make predictions by calling the `predict` method. Here’s an example:
+You can make predictions by calling the `predict` method. Here's an example:
 
 ```typescript
 const payload = {
@@ -44,7 +53,7 @@ const payload = {
 };
 
 const model = "flymyai/HiDream-I1-dev";
-const apiKey = process.env.REACT_APP_FLYMYAI_API_KEY || "";
+const apiKey = process.env.FLYMYAI_API_KEY || "";
 
 const client = new FlyMyAI({ apiKey });
 
@@ -58,7 +67,7 @@ try {
 
 ### Streaming Predictions
 
-If you want to stream predictions, you can use the `stream` method. Here’s how:
+If you want to stream predictions, you can use the `stream` method. Here's how:
 
 ```typescript
 const payload = {
@@ -128,7 +137,7 @@ try {
 
 ### Long-Running Predictions with Polling
 
-For operations requiring extended processing time, use predictAsync with polling:
+For operations requiring extended processing time, use `predictAsync` with polling:
 
 ```typescript
 const client = new FlyMyAI({
@@ -167,16 +176,16 @@ try {
 ### Waiting for all requests to be completed
 
 ```typescript
-import { FlyMyAI } from "your-module-path";
+import { FlyMyAI, AsyncPredictionResult } from "flymyai-js-client";
 
 async function main() {
-  const apiKey = "fly-secret-key";
+  const apiKey = process.env.FLYMYAI_API_KEY!;
   const model = "flymyai/model-name";
   const client = new FlyMyAI({ apiKey });
 
   const payloads: Array<Record<string, any>> = Array.from(
     { length: 9 },
-    (_, count) => ({
+    () => ({
       prompt: "a robotic funny cat with robotic stupid dog",
       height: 1024,
       width: 1024,
@@ -194,7 +203,7 @@ async function main() {
       payloads.map((payload) =>
         client.predictAsync<AsyncPredictionResult>(payload, model, {
           interval: 3000,
-          signal: createAbortSignal(36_000_000),
+          signal: AbortSignal.timeout(36_000_000),
         })
       )
     );
@@ -202,7 +211,7 @@ async function main() {
     for (const result of results) {
       const url = result.inference_responses?.[0]?.response?.sample?.[0]?.url;
       if (url) {
-        console.log(result.inference_responses[0].response.sample[0].url);
+        console.log(url);
       }
     }
   } catch (error) {
@@ -213,18 +222,15 @@ async function main() {
 main().catch(console.error);
 ```
 
-### Separately getting predict_id and the result of generation
+### Separately getting `predict_id` and the result of generation
 
-Get predict_id
+Get `predict_id`:
 
 ```typescript
 try {
   // Start the async prediction and get the prediction ID
   const predictionId = await client.asyncPredict(payload, model);
   console.log("Async prediction started. Prediction ID:", predictionId);
-
-  // You can now store this predictionId to check results later
-  // or pass it to another system component
 } catch (error) {
   if (error instanceof FlyMyAIError) {
     console.error("Failed to start async prediction:", error.message);
@@ -234,7 +240,7 @@ try {
 }
 ```
 
-Retrieve the final results when ready
+Retrieve the final results when ready:
 
 ```typescript
 try {
@@ -255,7 +261,7 @@ try {
 
 ### Error Handling
 
-Uses custom error handling. If an error occurs, a `FlyMyAIError` will be thrown. You can catch it like this:
+If an error occurs, a `FlyMyAIError` will be thrown:
 
 ```typescript
 try {
@@ -267,4 +273,14 @@ try {
     console.error("Unknown error:", error);
   }
 }
+```
+
+---
+
+## Monorepo Development
+
+```bash
+npm install
+npm run build   # builds legacy flymyai-js-client (rollup)
+npm test        # runs legacy Jest tests + workspace tsc, typecheck, lint, unit, OpenAPI contract, negative-control and perf tests
 ```

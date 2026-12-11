@@ -1,0 +1,37 @@
+{
+  "name": "@flymyai/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript SDK for FlyMy.AI Serverless Agents, Instant MCP tools, Embedded Multi-Tenant Deployments, and Models.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FlyMyAI/flymyai-js.git",
+    "directory": "packages/sdk"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "prepack": "tsc -b --clean && tsc -b"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -17,6 +17,8 @@
             "tslib": [
                 "@/node_modules/tslib/tslib.d.ts"
             ]
-        },
-    }
+        }
+    },
+    "include": ["src/**/*.ts"],
+    "exclude": ["packages", "tests", "dist", "node_modules"]
 }
