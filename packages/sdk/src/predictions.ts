@@ -3,9 +3,12 @@ import {
   FlyMyAISSEParseError,
   FlyMyAIStreamError,
   FlyMyAIStreamInterrupted,
+  FlyMyAITimeoutError,
+  MAX_RETRY_AFTER_MS,
   createErrorFromResponse,
-  parseRetryAfterMs,
+  parseRetryAfterHeaders,
   parseShouldRetryHeader,
+  redactSecrets,
 } from "./errors.js";
 import { generateIdempotencyKey } from "./http.js";
 import { parseJsonSseStream } from "./sse.js";
@@ -18,7 +21,6 @@ import type {
 } from "./types.js";
 
 const DEFAULT_PREDICT_BASE_URL = "https://api.flymy.ai/api/v1";
-const MAX_RETRY_AFTER_MS = 120_000;
 const FINAL_CONFLICT_CODES = new Set(["idempotency_key_reused", "tool_outcome_unknown"]);
 
 function normalizePredictBaseUrl(raw: string): string {
@@ -31,10 +33,22 @@ function normalizePredictBaseUrl(raw: string): string {
 
 function parseModelSlug(model: string): [string, string] {
   const parts = model.split("/");
-  if (parts.length !== 2 || !parts[0]?.trim() || !parts[1]?.trim()) {
+  const owner = parts[0]?.trim() ?? "";
+  const modelName = parts[1]?.trim() ?? "";
+  if (
+    parts.length !== 2 ||
+    owner.length === 0 ||
+    modelName.length === 0 ||
+    owner === "." ||
+    owner === ".." ||
+    modelName === "." ||
+    modelName === ".." ||
+    owner.includes("\\") ||
+    modelName.includes("\\")
+  ) {
     throw new FlyMyAIError('Model must be in the format "user/modelName".');
   }
-  return [encodeURIComponent(parts[0].trim()), encodeURIComponent(parts[1].trim())];
+  return [encodeURIComponent(owner), encodeURIComponent(modelName)];
 }
 
 function isErrorEvent(data: unknown): boolean {
@@ -71,20 +85,6 @@ function shouldRetryPredictionStatus(status: number, headers: Headers, body: str
     // Non-JSON response body.
   }
   return status === 408 || status === 409 || status === 429 || status >= 500;
-}
-
-function predictionRetryAfterMs(headers?: Headers): number | undefined {
-  if (!headers) {
-    return undefined;
-  }
-  const rawMs = headers.get("retry-after-ms");
-  if (rawMs) {
-    const parsed = Number.parseFloat(rawMs);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return parsed;
-    }
-  }
-  return parseRetryAfterMs(headers.get("retry-after"));
 }
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
@@ -127,21 +127,29 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+interface ManagedResponse {
+  response: Response;
+  signal: AbortSignal;
+  isTimedOut: () => boolean;
+  cleanup: () => void;
+}
+
 /**
  * Model inference / predictions API (sync SSE, streaming SSE, async submit/poll, OpenAPI schema).
- * Preserves the exact OpenAI/Anthropic retry and stream-interruption guarantees of flymyai-js-client.
+ * Retries only before 2xx response headers arrive; once a 2xx response starts, a dropped or
+ * truncated stream is never automatically re-dispatched.
  */
 export class PredictionsResource {
   readonly baseUrl: string;
-  private readonly apiKey: string;
-  private readonly fetchImpl: typeof globalThis.fetch;
-  private readonly maxRetries: number;
-  private readonly retryBaseDelayMs: number;
-  private readonly retryMaxDelayMs: number;
-  private readonly timeoutMs: number;
+  #apiKey: string;
+  #fetchImpl: typeof globalThis.fetch;
+  #maxRetries: number;
+  #retryBaseDelayMs: number;
+  #retryMaxDelayMs: number;
+  #timeoutMs: number;
 
   constructor(options: FlyMyAIClientOptions, defaultGatewayBaseUrl: string) {
-    this.apiKey = options.apiKey.trim();
+    this.#apiKey = options.apiKey.trim();
     this.baseUrl = normalizePredictBaseUrl(
       options.predictBaseUrl ?? `${defaultGatewayBaseUrl.replace(/\/+$/, "")}/api/v1`,
     );
@@ -149,28 +157,28 @@ export class PredictionsResource {
     if (typeof fetchCandidate !== "function") {
       throw new FlyMyAIError("No global fetch implementation found. Pass `fetch` in client options.");
     }
-    this.fetchImpl = fetchCandidate;
-    this.maxRetries = Math.max(0, options.maxRetries ?? 2);
-    this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 500);
-    this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, options.retryMaxDelayMs ?? 8_000);
-    this.timeoutMs = Math.max(100, options.timeoutMs ?? 600_000);
+    this.#fetchImpl = fetchCandidate;
+    this.#maxRetries = Math.max(0, options.maxRetries ?? 2);
+    this.#retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 500);
+    this.#retryMaxDelayMs = Math.max(this.#retryBaseDelayMs, options.retryMaxDelayMs ?? 8_000);
+    this.#timeoutMs = Math.max(100, options.timeoutMs ?? 600_000);
   }
 
   private retryDelayMs(retriesDone: number, headers?: Headers): number {
-    const serverWait = predictionRetryAfterMs(headers);
+    const serverWait = headers ? parseRetryAfterHeaders(headers) : undefined;
     if (serverWait !== undefined && serverWait > 0 && serverWait <= MAX_RETRY_AFTER_MS) {
       return serverWait;
     }
     const backoff = Math.min(
-      this.retryBaseDelayMs * Math.pow(2, Math.max(retriesDone, 0)),
-      this.retryMaxDelayMs,
+      this.#retryBaseDelayMs * Math.pow(2, Math.max(retriesDone, 0)),
+      this.#retryMaxDelayMs,
     );
     return backoff * (1 - 0.25 * Math.random());
   }
 
   private headers(accept: string, extra: Record<string, string> = {}): Headers {
     return new Headers({
-      "x-api-key": this.apiKey,
+      "x-api-key": this.#apiKey,
       accept,
       ...extra,
     });
@@ -183,47 +191,89 @@ export class PredictionsResource {
       signal?: AbortSignal | undefined;
       accept?: ((status: number) => boolean) | undefined;
       maxRetries?: number | undefined;
+      idempotencyKey?: string | undefined;
     } = {},
-  ): Promise<Response> {
-    const maxRetries = opts.maxRetries ?? this.maxRetries;
+  ): Promise<ManagedResponse> {
+    const maxRetries = opts.maxRetries ?? this.#maxRetries;
     const accept = opts.accept ?? ((status: number) => status >= 200 && status < 300);
 
     for (let attempt = 0; ; attempt += 1) {
       if (opts.signal?.aborted) {
-        throw new FlyMyAIError("Request aborted", { cause: opts.signal.reason });
+        throw new FlyMyAIError("Request aborted", {
+          idempotencyKey: opts.idempotencyKey,
+          cause: opts.signal.reason,
+        });
       }
       const controller = new AbortController();
-      const onAbort = (): void => controller.abort();
+      let timedOut = false;
+      const onAbort = (): void => {
+        controller.abort(opts.signal?.reason ?? new FlyMyAIError("Request aborted"));
+      };
       opts.signal?.addEventListener("abort", onAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(
+          new FlyMyAITimeoutError(`Prediction request timed out after ${this.#timeoutMs} ms`, {
+            idempotencyKey: opts.idempotencyKey,
+          }),
+        );
+      }, this.#timeoutMs);
+
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onAbort);
+      };
 
       let response: Response;
       try {
-        response = await this.fetchImpl(url, { ...init, signal: controller.signal });
+        response = await this.#fetchImpl(url, {
+          ...init,
+          redirect: "error",
+          signal: controller.signal,
+        });
       } catch (error) {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener("abort", onAbort);
+        cleanup();
         if (opts.signal?.aborted) {
-          throw new FlyMyAIError("Request aborted", { cause: opts.signal.reason });
+          throw new FlyMyAIError("Request aborted", {
+            idempotencyKey: opts.idempotencyKey,
+            cause: opts.signal.reason,
+          });
         }
         if (attempt < maxRetries) {
           await sleepAbortable(this.retryDelayMs(attempt), opts.signal);
           continue;
         }
+        if (timedOut) {
+          throw new FlyMyAITimeoutError(`Prediction request timed out after ${this.#timeoutMs} ms`, {
+            idempotencyKey: opts.idempotencyKey,
+            cause: error,
+          });
+        }
         throw new FlyMyAIError(
-          `Request failed after ${attempt + 1} attempt(s): ${errorMessage(error)}`,
-          { cause: error },
+          `Request failed after ${attempt + 1} attempt(s): ${redactSecrets(errorMessage(error), this.#apiKey)}`,
+          { idempotencyKey: opts.idempotencyKey, cause: error },
         );
       }
 
-      clearTimeout(timer);
       if (accept(response.status)) {
-        opts.signal?.removeEventListener("abort", onAbort);
-        return response;
+        // Keep signal and timeout active until caller finishes consuming the body or stream.
+        return {
+          response,
+          signal: controller.signal,
+          isTimedOut: () => timedOut,
+          cleanup,
+        };
       }
 
-      opts.signal?.removeEventListener("abort", onAbort);
-      const bodyText = await response.text().catch(() => "");
+      let bodyText = "";
+      try {
+        bodyText = await response.text();
+      } catch {
+        bodyText = "";
+      } finally {
+        cleanup();
+      }
+
       if (attempt < maxRetries && shouldRetryPredictionStatus(response.status, response.headers, bodyText)) {
         await sleepAbortable(this.retryDelayMs(attempt, response.headers), opts.signal);
         continue;
@@ -235,13 +285,16 @@ export class PredictionsResource {
       } catch {
         // Keep raw body text.
       }
-      throw createErrorFromResponse(response.status, parsedBody, response.headers, this.apiKey);
+      throw createErrorFromResponse(response.status, parsedBody, response.headers, this.#apiKey, {
+        idempotencyKey: opts.idempotencyKey,
+      });
     }
   }
 
   /**
    * Run a synchronous prediction and return the final SSE event payload.
-   * Retries automatically if the stream cuts before any event arrives.
+   * Retries happen only before 2xx response headers arrive; once the gateway
+   * accepts the request (HTTP 2xx), it is never resent automatically.
    */
   async predict<T = PredictionResult>(
     payload: Record<string, unknown>,
@@ -251,50 +304,65 @@ export class PredictionsResource {
     const [user, modelName] = parseModelSlug(model);
     const url = `${this.baseUrl}/${user}/${modelName}/predict`;
 
-    for (let attempt = 0; ; attempt += 1) {
-      const response = await this.send(
-        url,
-        {
-          method: "POST",
-          headers: this.headers("application/json"),
-          body: buildFormData(payload),
-        },
-        { signal: options?.signal },
-      );
+    const managed = await this.send(
+      url,
+      {
+        method: "POST",
+        headers: this.headers("application/json"),
+        body: buildFormData(payload),
+      },
+      { signal: options?.signal },
+    );
 
-      const events: unknown[] = [];
-      let readError: unknown = null;
-      try {
-        for await (const event of parseJsonSseStream(response)) {
-          events.push(event);
+    const events: unknown[] = [];
+    try {
+      for await (const event of parseJsonSseStream(managed.response, managed.signal)) {
+        if (isErrorEvent(event)) {
+          throw new FlyMyAIStreamError(`Stream error: ${redactSecrets(JSON.stringify(event), this.#apiKey)}`, {
+            eventsReceived: events.length + 1,
+            data: event,
+          });
         }
-      } catch (error) {
-        if (error instanceof FlyMyAISSEParseError) {
-          throw error;
-        }
-        readError = error;
+        events.push(event);
       }
-
-      if (events.length > 0) {
-        return events[events.length - 1] as T;
+    } catch (error) {
+      if (
+        error instanceof FlyMyAIStreamError ||
+        error instanceof FlyMyAISSEParseError ||
+        error instanceof FlyMyAITimeoutError
+      ) {
+        throw error;
       }
-      if (attempt < this.maxRetries) {
-        await sleepAbortable(this.retryDelayMs(attempt), options?.signal);
-        continue;
-      }
-      if (readError) {
-        throw new FlyMyAIError(`Prediction failed: ${errorMessage(readError)}`, {
-          cause: readError,
+      if (managed.isTimedOut()) {
+        throw new FlyMyAITimeoutError(`Prediction timed out after ${this.#timeoutMs} ms`, {
+          cause: error,
         });
       }
-      throw new FlyMyAIError("No valid data events found in response.");
+      if (options?.signal?.aborted) {
+        throw new FlyMyAIError("Request aborted", { cause: options.signal.reason });
+      }
+      throw new FlyMyAIStreamInterrupted(
+        `Prediction stream broke after ${events.length} event(s): ${redactSecrets(errorMessage(error), this.#apiKey)}. ` +
+          "It is not sent again automatically.",
+        { eventsReceived: events.length, cause: error },
+      );
+    } finally {
+      managed.cleanup();
     }
+
+    if (events.length > 0) {
+      return events[events.length - 1] as T;
+    }
+    throw new FlyMyAIStreamInterrupted(
+      "No valid data events found in response. It is not sent again automatically.",
+      { eventsReceived: 0 },
+    );
   }
 
   /**
-   * Stream prediction SSE events. Retries only before the first event arrives;
-   * once any event has been delivered, a dropped connection throws
-   * FlyMyAIStreamInterrupted and an in-band error event throws FlyMyAIStreamError.
+   * Stream prediction SSE events. Retries happen only before 2xx response headers arrive;
+   * once HTTP 2xx is accepted, a broken or empty stream throws FlyMyAIStreamInterrupted
+   * and an in-band error event throws FlyMyAIStreamError.
    */
   async *stream<T = PredictionResult>(
     payload: Record<string, unknown>,
@@ -305,51 +373,50 @@ export class PredictionsResource {
     const url = `${this.baseUrl}/${user}/${modelName}/predict/stream/`;
     let received = 0;
 
-    for (let attempt = 0; ; attempt += 1) {
-      const response = await this.send(
-        url,
-        {
-          method: "POST",
-          headers: this.headers("text/event-stream"),
-          body: buildFormData(payload),
-        },
-        { signal: options?.signal },
+    const managed = await this.send(
+      url,
+      {
+        method: "POST",
+        headers: this.headers("text/event-stream"),
+        body: buildFormData(payload),
+      },
+      { signal: options?.signal },
+    );
+
+    try {
+      for await (const event of parseJsonSseStream(managed.response, managed.signal)) {
+        received += 1;
+        if (isErrorEvent(event)) {
+          throw new FlyMyAIStreamError(`Stream error: ${redactSecrets(JSON.stringify(event), this.#apiKey)}`, {
+            eventsReceived: received,
+            data: event,
+          });
+        }
+        yield event as T;
+      }
+    } catch (error) {
+      if (
+        error instanceof FlyMyAIStreamError ||
+        error instanceof FlyMyAISSEParseError ||
+        error instanceof FlyMyAITimeoutError
+      ) {
+        throw error;
+      }
+      if (managed.isTimedOut()) {
+        throw new FlyMyAITimeoutError(`Prediction stream timed out after ${this.#timeoutMs} ms`, {
+          cause: error,
+        });
+      }
+      if (options?.signal?.aborted) {
+        throw new FlyMyAIError("Request aborted", { cause: options.signal.reason });
+      }
+      throw new FlyMyAIStreamInterrupted(
+        `The stream broke after ${received} event(s): ${redactSecrets(errorMessage(error), this.#apiKey)}. ` +
+          "It is not sent again automatically.",
+        { eventsReceived: received, cause: error },
       );
-
-      try {
-        for await (const event of parseJsonSseStream(response)) {
-          received += 1;
-          if (isErrorEvent(event)) {
-            throw new FlyMyAIStreamError(`Stream error: ${JSON.stringify(event)}`, {
-              eventsReceived: received,
-              data: event,
-            });
-          }
-          yield event as T;
-        }
-      } catch (error) {
-        if (error instanceof FlyMyAIStreamError || error instanceof FlyMyAISSEParseError) {
-          throw error;
-        }
-        if (received > 0) {
-          throw new FlyMyAIStreamInterrupted(
-            `The stream broke after ${received} event(s): ${errorMessage(error)}. ` +
-              "It is not sent again automatically.",
-            { eventsReceived: received, cause: error },
-          );
-        }
-        if (attempt < this.maxRetries) {
-          await sleepAbortable(this.retryDelayMs(attempt), options?.signal);
-          continue;
-        }
-        throw new FlyMyAIError(`Streaming failed: ${errorMessage(error)}`, { cause: error });
-      }
-
-      if (received === 0 && attempt < this.maxRetries) {
-        await sleepAbortable(this.retryDelayMs(attempt), options?.signal);
-        continue;
-      }
-      return;
+    } finally {
+      managed.cleanup();
     }
   }
 
@@ -363,7 +430,7 @@ export class PredictionsResource {
   ): Promise<string> {
     const [user, modelName] = parseModelSlug(model);
     const idempotencyKey = options?.idempotencyKey?.trim() || generateIdempotencyKey("flymyai-js");
-    const response = await this.send(
+    const managed = await this.send(
       `${this.baseUrl}/${user}/${modelName}/predict/async/`,
       {
         method: "POST",
@@ -372,14 +439,19 @@ export class PredictionsResource {
       },
       {
         signal: options?.signal,
+        idempotencyKey,
         accept: (status) => status === 200 || status === 202,
       },
     );
-    const data = (await response.json()) as Record<string, unknown>;
-    if (typeof data["prediction_id"] !== "string" || data["prediction_id"].length === 0) {
-      throw new FlyMyAIError("Missing prediction_id in response.");
+    try {
+      const data = (await managed.response.json()) as Record<string, unknown>;
+      if (typeof data["prediction_id"] !== "string" || data["prediction_id"].length === 0) {
+        throw new FlyMyAIError("Missing prediction_id in response.", { idempotencyKey });
+      }
+      return data["prediction_id"];
+    } finally {
+      managed.cleanup();
     }
-    return data["prediction_id"];
   }
 
   /**
@@ -394,7 +466,7 @@ export class PredictionsResource {
     const url = new URL(`${this.baseUrl}/${user}/${modelName}/predict/async/result/`);
     url.searchParams.set("request_id", predictionId);
 
-    const response = await this.send(
+    const managed = await this.send(
       url.toString(),
       {
         method: "GET",
@@ -405,10 +477,14 @@ export class PredictionsResource {
         accept: (status) => status === 425 || (status >= 200 && status < 300),
       },
     );
-    if (response.status === 425) {
-      return { status: "pending" };
+    try {
+      if (managed.response.status === 425) {
+        return { status: "pending" };
+      }
+      return (await managed.response.json()) as T;
+    } finally {
+      managed.cleanup();
     }
-    return (await response.json()) as T;
   }
 
   /**
@@ -457,7 +533,7 @@ export class PredictionsResource {
     options?: { maxRetries?: number | undefined; signal?: AbortSignal | undefined },
   ): Promise<OpenAPISchemaResponse> {
     const [user, modelName] = parseModelSlug(model);
-    const response = await this.send(
+    const managed = await this.send(
       `${this.baseUrl}/${user}/${modelName}/openapi-schema`,
       {
         method: "GET",
@@ -468,12 +544,16 @@ export class PredictionsResource {
         maxRetries: options?.maxRetries,
       },
     );
-    const data = (await response.json()) as Record<string, unknown>;
-    return {
-      ...data,
-      openapi_schema: (data["openapi_schema"] as Record<string, unknown>) ?? {},
-      status: typeof data["status"] === "number" ? data["status"] : response.status,
-    };
+    try {
+      const data = (await managed.response.json()) as Record<string, unknown>;
+      return {
+        ...data,
+        openapi_schema: (data["openapi_schema"] as Record<string, unknown>) ?? {},
+        status: typeof data["status"] === "number" ? data["status"] : managed.response.status,
+      };
+    } finally {
+      managed.cleanup();
+    }
   }
 }
 

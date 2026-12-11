@@ -27,7 +27,7 @@ export function validateRequestAgainstOpenAPI({ method, url, headers, body }) {
   const exact = MATCHERS.find((m) => m.template === pathname);
   const matched = exact ?? MATCHERS.find((m) => m.regex.test(pathname));
   if (!matched) {
-    throw new Error(`OpenAPI contract violation: path '${pathname}' not found in live schema`);
+    throw new Error(`OpenAPI contract violation: path '${pathname}' not found in snapshot schema`);
   }
 
   const operation = matched.spec[lowerMethod];
@@ -79,4 +79,49 @@ export function validateRequestAgainstOpenAPI({ method, url, headers, body }) {
   }
 
   return matched.template;
+}
+
+export function validateResponseAgainstOpenAPI(schemaName, payload) {
+  const schema = SCHEMAS[schemaName];
+  if (!schema) {
+    throw new Error(`OpenAPI schema '${schemaName}' not found in snapshot`);
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error(`OpenAPI response violation for '${schemaName}': expected JSON object`);
+  }
+  const props = schema.properties ?? {};
+  for (const reqField of schema.required ?? []) {
+    if (!(reqField in payload)) {
+      throw new Error(
+        `OpenAPI response violation for '${schemaName}': missing required response field '${reqField}'`,
+      );
+    }
+  }
+  for (const key of Object.keys(payload)) {
+    if (!(key in props)) {
+      throw new Error(
+        `OpenAPI response violation for '${schemaName}': unknown response field '${key}'`,
+      );
+    }
+    const def = props[key];
+    const val = payload[key];
+    if (val === null) {
+      if (!def.nullable && !Array.isArray(def.oneOf)) {
+        throw new Error(
+          `OpenAPI response violation for '${schemaName}.${key}': null value for non-nullable field`,
+        );
+      }
+      continue;
+    }
+    if (def.type === "boolean" && typeof val !== "boolean") {
+      throw new Error(`OpenAPI response violation for '${schemaName}.${key}': expected boolean`);
+    }
+    if (def.type === "string" && typeof val !== "string") {
+      throw new Error(`OpenAPI response violation for '${schemaName}.${key}': expected string`);
+    }
+    if (def.type === "integer" && (!Number.isInteger(val))) {
+      throw new Error(`OpenAPI response violation for '${schemaName}.${key}': expected integer`);
+    }
+  }
+  return schema;
 }

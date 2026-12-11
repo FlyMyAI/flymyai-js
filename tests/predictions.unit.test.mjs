@@ -6,6 +6,8 @@ import {
   FlyMyAISSEParseError,
   FlyMyAIStreamError,
   FlyMyAIStreamInterrupted,
+  FlyMyAITimeoutError,
+  parseJsonSseStream,
 } from "../packages/sdk/dist/index.js";
 
 function sseResponse(chunks, { failAfter = false } = {}) {
@@ -31,31 +33,54 @@ function sseResponse(chunks, { failAfter = false } = {}) {
   });
 }
 
-test("predictions.stream preserves multi-byte UTF-8 split across chunks", async () => {
-  const bytes = new TextEncoder().encode('data: {"text":"Привет 🚀 мир"}\n\n');
-  const client = new FlyMyAI({
-    apiKey: "fly-test-pred-key-123456",
-    retryBaseDelayMs: 1,
-    fetch: async () => sseResponse([bytes.slice(0, 17), bytes.slice(17, 23), bytes.slice(23)]),
-  });
-
+test("parseJsonSseStream handles UTF-8 splits, CRLF, standalone CR, comments, multi-line data, and WHATWG EOF", async () => {
+  const bytes = new TextEncoder().encode(
+    ': keepalive comment\r\ndata: {"text":"Привет 🚀 мир"}\r\n\r\n' +
+      'data: {\rdata: "multi": true\rdata: }\r\r' +
+      'data: {"truncated_unterminated_at_eof":',
+  );
+  const res = sseResponse([
+    bytes.slice(0, 26),
+    bytes.slice(26, 39),
+    bytes.slice(39, 55),
+    bytes.slice(55),
+  ]);
   const received = [];
-  for await (const evt of client.predictions.stream({ prompt: "hi" }, "flymyai/demo")) {
+  for await (const evt of parseJsonSseStream(res)) {
     received.push(evt);
   }
-  assert.deepEqual(received, [{ text: "Привет 🚀 мир" }]);
+  assert.deepEqual(received, [{ text: "Привет 🚀 мир" }, { multi: true }]);
 });
 
-test("predictions.stream retries before first event, never retries after first event", async () => {
-  let calls = 0;
+test("parseJsonSseStream truncates huge invalid JSON preview in FlyMyAISSEParseError", async () => {
+  const hugeBad = "{" + "x".repeat(500);
+  const res = sseResponse([`data: ${hugeBad}\n\n`]);
+  await assert.rejects(
+    async () => {
+      for await (const _ of parseJsonSseStream(res)) {
+        // should throw
+      }
+    },
+    (err) => {
+      assert.ok(err instanceof FlyMyAISSEParseError);
+      assert.ok(err.message.includes("...(truncated)"));
+      assert.ok(err.message.length < 300);
+      return true;
+    },
+  );
+});
+
+test("predictions.stream retries on pre-header 503, NEVER retries after HTTP 200 headers arrive", async () => {
+  let preHeaderCalls = 0;
   const retryClient = new FlyMyAI({
     apiKey: "fly-test-pred-key-123456",
     maxRetries: 2,
     retryBaseDelayMs: 1,
-    fetch: async () => {
-      calls += 1;
-      if (calls === 1) {
-        return sseResponse([], { failAfter: true });
+    fetch: async (_url, init) => {
+      assert.equal(init.redirect, "error");
+      preHeaderCalls += 1;
+      if (preHeaderCalls === 1) {
+        return new Response("busy", { status: 503, headers: { "x-should-retry": "true" } });
       }
       return sseResponse(['data: {"ok":true}\n\n']);
     },
@@ -64,9 +89,31 @@ test("predictions.stream retries before first event, never retries after first e
   for await (const evt of retryClient.predictions.stream({ prompt: "a" }, "flymyai/demo")) {
     ok.push(evt);
   }
-  assert.equal(calls, 2);
+  assert.equal(preHeaderCalls, 2);
   assert.deepEqual(ok, [{ ok: true }]);
 
+  // Post-200 failure BEFORE first event must NOT retry paid POST!
+  let empty200Calls = 0;
+  const empty200Client = new FlyMyAI({
+    apiKey: "fly-test-pred-key-123456",
+    maxRetries: 2,
+    retryBaseDelayMs: 1,
+    fetch: async () => {
+      empty200Calls += 1;
+      return sseResponse([], { failAfter: true });
+    },
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _ of empty200Client.predictions.stream({ prompt: "b" }, "flymyai/demo")) {
+        // should throw
+      }
+    },
+    (err) => err instanceof FlyMyAIStreamInterrupted && err.eventsReceived === 0,
+  );
+  assert.equal(empty200Calls, 1, "Must never retry paid POST after 200 headers");
+
+  // Post-200 mid-stream failure must NOT retry either.
   let midStreamCalls = 0;
   const cutClient = new FlyMyAI({
     apiKey: "fly-test-pred-key-123456",
@@ -88,6 +135,69 @@ test("predictions.stream retries before first event, never retries after first e
   );
   assert.equal(midStreamCalls, 1);
   assert.deepEqual(got, [{ step: 1 }]);
+});
+
+test("predictions.stream and predict keep AbortSignal and timeoutMs active during SSE stream reading", async () => {
+  const ac = new AbortController();
+  let readerCancelled = false;
+  const client = new FlyMyAI({
+    apiKey: "fly-test-pred-key-123456",
+    maxRetries: 0,
+    fetch: async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"step":1}\n\n'));
+        },
+        cancel() {
+          readerCancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+
+  const got = [];
+  await assert.rejects(
+    async () => {
+      for await (const evt of client.predictions.stream(
+        { prompt: "slow" },
+        "flymyai/demo",
+        { signal: ac.signal },
+      )) {
+        got.push(evt);
+        setTimeout(() => ac.abort(new Error("caller_stopped")), 15);
+      }
+    },
+    (err) => err instanceof FlyMyAIError && /aborted/i.test(err.message),
+  );
+  assert.deepEqual(got, [{ step: 1 }]);
+  assert.equal(readerCancelled, true);
+
+  // Also verify timeoutMs aborts a stalled 200 SSE stream during predict().
+  const timeoutClient = new FlyMyAI({
+    apiKey: "fly-test-pred-key-123456",
+    maxRetries: 0,
+    timeoutMs: 120,
+    fetch: async () => {
+      const stream = new ReadableStream({
+        start() {
+          // Never emits or closes.
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  await assert.rejects(
+    () => timeoutClient.predictions.predict({ prompt: "hang" }, "flymyai/demo"),
+    FlyMyAITimeoutError,
+  );
 });
 
 test("predictions.stream throws FlyMyAIStreamError on gateway error events and FlyMyAISSEParseError on bad JSON", async () => {
@@ -120,7 +230,7 @@ test("predictions.stream throws FlyMyAIStreamError on gateway error events and F
   );
 });
 
-test("predictions.predict returns last event and retries on cut before first event", async () => {
+test("predictions.predict returns last event, rejects path traversal slugs, and does NOT resend after 200", async () => {
   let calls = 0;
   const client = new FlyMyAI({
     apiKey: "fly-test-pred-key-123456",
@@ -129,7 +239,7 @@ test("predictions.predict returns last event and retries on cut before first eve
     fetch: async () => {
       calls += 1;
       if (calls === 1) {
-        return sseResponse([], { failAfter: true });
+        return new Response("busy", { status: 503 });
       }
       return sseResponse([
         'data: {"progress":50}\n\n',
@@ -141,9 +251,13 @@ test("predictions.predict returns last event and retries on cut before first eve
   const result = await client.predictions.predict({ prompt: "cat" }, "flymyai/HiDream-I1-dev");
   assert.equal(calls, 2);
   assert.deepEqual(result, { output_data: { output: ["done"] } });
+
+  for (const badSlug of ["../secret", "flymyai/..", "./model", "noslash", "a/b/c"]) {
+    await assert.rejects(() => client.predictions.predict({}, badSlug), FlyMyAIError);
+  }
 });
 
-test("predictions.asyncPredict reuses one Idempotency-Key across retries and respects x-should-retry: false", async () => {
+test("predictions.asyncPredict reuses one Idempotency-Key across retries and exposes it on error", async () => {
   const keys = [];
   const client = new FlyMyAI({
     apiKey: "fly-test-pred-key-123456",
@@ -169,12 +283,14 @@ test("predictions.asyncPredict reuses one Idempotency-Key across retries and res
   assert.equal(keys[0], keys[1]);
 
   let noRetryCalls = 0;
+  let lastKey = null;
   const noRetryClient = new FlyMyAI({
     apiKey: "fly-test-pred-key-123456",
     maxRetries: 2,
     retryBaseDelayMs: 1,
-    fetch: async () => {
+    fetch: async (_url, init) => {
       noRetryCalls += 1;
+      lastKey = new Headers(init.headers).get("Idempotency-Key");
       return new Response(JSON.stringify({ code: "idempotency_key_reused", detail: "reused" }), {
         status: 409,
         headers: { "content-type": "application/json" },
@@ -183,7 +299,7 @@ test("predictions.asyncPredict reuses one Idempotency-Key across retries and res
   });
   await assert.rejects(
     () => noRetryClient.predictions.asyncPredict({ prompt: "cat" }, "flymyai/flux"),
-    FlyMyAIError,
+    (err) => err instanceof FlyMyAIError && err.idempotencyKey === lastKey,
   );
   assert.equal(noRetryCalls, 1);
 });

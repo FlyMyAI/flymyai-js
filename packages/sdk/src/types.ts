@@ -11,14 +11,11 @@ export type JsonArray = JsonValue[];
 
 export type ExecutionStatus =
   | "pending"
-  | "queued"
   | "running"
   | "completed"
   | "failed"
   | "cancelled"
-  | "awaiting_user"
-  | "awaiting_user_setup"
-  | "awaiting_approval"
+  | "archived"
   | (string & {});
 
 export type DeploymentStatus = "draft" | "active" | "paused" | "archived" | (string & {});
@@ -75,11 +72,19 @@ export interface DeploymentPreflightResponse {
 
 export interface AgentAccessRequirement {
   public_id?: string;
+  agent_version?: string;
   slot: string;
   toolkit_slug: string;
-  cardinality: string;
-  exact_actions?: string[];
-  requires_connection?: boolean;
+  adapter_provider?: string | null;
+  connection_required: boolean;
+  hosted_setup_supported?: boolean;
+  cardinality?: string;
+  exact_actions?: Record<string, unknown> | string[];
+  inferred_actions?: Record<string, unknown> | string[];
+  risk_class?: string;
+  policy?: Record<string, unknown>;
+  created_at?: string;
+  updated_at?: string;
   [key: string]: unknown;
 }
 
@@ -105,10 +110,15 @@ export interface ConnectionBinding {
   [key: string]: unknown;
 }
 
+export interface DeploymentVersionSummary {
+  public_id?: string;
+  [key: string]: unknown;
+}
+
 export interface DeploymentAccessResponse {
   deployment: AgentDeployment;
-  active_version: Record<string, unknown> | null;
-  candidate_version: Record<string, unknown> | null;
+  active_version: DeploymentVersionSummary | null;
+  candidate_version: DeploymentVersionSummary | null;
   requirements: AgentAccessRequirement[];
   principals: ExternalPrincipal[];
   connections: IntegrationConnection[];
@@ -169,12 +179,20 @@ export interface AgentExecutionDetail {
   [key: string]: unknown;
 }
 
+export interface ExecutionControlState {
+  status?: string;
+  retryable?: boolean;
+  owner_review_path?: string;
+  [key: string]: unknown;
+}
+
 export interface AgentExecutionStatus {
   id?: string;
   status: ExecutionStatus;
   run_seq?: number;
   is_settled?: boolean;
   poll_complete?: boolean;
+  control?: ExecutionControlState;
   error?: string | null;
   agent_result?: unknown;
   [key: string]: unknown;
@@ -328,8 +346,14 @@ export interface ReplaceMcpResourceSetMembersInput {
 }
 
 export interface RequestOptions {
+  /**
+   * Caller-owned Idempotency-Key for mutating endpoints.
+   * When omitted on endpoints requiring idempotency, the SDK generates one and
+   * exposes it on any thrown `FlyMyAIError.idempotencyKey`.
+   */
   idempotencyKey?: string | undefined;
   signal?: AbortSignal | undefined;
+  /** Per-HTTP-request timeout in milliseconds. */
   timeoutMs?: number | undefined;
   headers?: Record<string, string> | undefined;
 }
@@ -337,6 +361,12 @@ export interface RequestOptions {
 export interface WaitOptions {
   pollIntervalMs?: number | undefined;
   maxPollIntervalMs?: number | undefined;
+  /**
+   * Total polling deadline in milliseconds (default 300,000 ms).
+   * Separate from per-request HTTP `timeoutMs` on `RequestOptions`.
+   */
+  waitTimeoutMs?: number | undefined;
+  /** Per-HTTP-request timeout in milliseconds for each status/detail poll. */
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
   onStatus?: ((status: AgentExecutionStatus) => void) | undefined;

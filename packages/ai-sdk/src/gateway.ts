@@ -12,21 +12,31 @@ export interface GatewayConfigInput {
 export interface FlyMyAIGatewayConfig {
   readonly baseURL: string;
   readonly apiKey: string;
-  readonly headers: Readonly<Record<string, string>>;
 }
 
 const ENDPOINT_ID_PATTERN = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/;
 
 /**
- * Returns drop-in baseURL and headers for official @ai-sdk/openai, @ai-sdk/anthropic,
- * @ai-sdk/google or openai/anthropic/google SDK clients routed through FlyMy.AI at 0% markup.
+ * Returns drop-in `baseURL` and `apiKey` for official `@ai-sdk/openai`, `@ai-sdk/anthropic`,
+ * `@ai-sdk/google`, or provider SDK clients routed through FlyMy.AI at 0% markup.
+ *
+ * The FlyMy.AI LLM gateway accepts each provider SDK's native auth header (`Authorization: Bearer`,
+ * `x-api-key`, `x-goog-api-key`), so no duplicate custom header is added.
  */
 export function getFlyMyAIGatewayConfig(input: GatewayConfigInput): FlyMyAIGatewayConfig {
   if (!input.apiKey || input.apiKey.trim().length === 0) {
     throw new FlyMyAIError("Gateway config requires a non-empty apiKey.");
   }
   const endpointId = input.endpointId.trim().replace(/^\/+|\/+$/g, "");
-  if (!ENDPOINT_ID_PATTERN.test(endpointId)) {
+  const parts = endpointId.split("/");
+  if (
+    !ENDPOINT_ID_PATTERN.test(endpointId) ||
+    parts.length !== 2 ||
+    parts[0] === "." ||
+    parts[0] === ".." ||
+    parts[1] === "." ||
+    parts[1] === ".."
+  ) {
     throw new FlyMyAIError(
       `Invalid endpointId "${endpointId}". Expected "<owner>/<model>", e.g. "flymyai/claude-haiku-5-5".`,
     );
@@ -43,9 +53,6 @@ export function getFlyMyAIGatewayConfig(input: GatewayConfigInput): FlyMyAIGatew
   return {
     baseURL: `${root}/api/v1/${endpointId}/${suffix}`,
     apiKey: key,
-    headers: {
-      "X-API-KEY": key,
-    },
   };
 }
 

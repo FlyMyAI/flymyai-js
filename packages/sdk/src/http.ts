@@ -1,6 +1,7 @@
 import {
   FlyMyAIError,
   FlyMyAITimeoutError,
+  MAX_RETRY_AFTER_MS,
   createErrorFromResponse,
   redactSecrets,
 } from "./errors.js";
@@ -31,7 +32,7 @@ export function generateIdempotencyKey(prefix = "fmts"): string {
 function normalizeBaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
   if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
-    throw new FlyMyAIError(`Invalid FlyMy.AI baseUrl: must start with http:// or https://`);
+    throw new FlyMyAIError("Invalid FlyMy.AI baseUrl: must start with http:// or https://");
   }
   return trimmed;
 }
@@ -80,11 +81,11 @@ function computeBackoffMs(
   maxDelayMs: number,
   retryAfterMs?: number,
 ): number {
-  if (retryAfterMs !== undefined) {
-    return Math.min(Math.max(retryAfterMs, 0), maxDelayMs);
+  if (retryAfterMs !== undefined && retryAfterMs >= 0 && retryAfterMs <= MAX_RETRY_AFTER_MS) {
+    return retryAfterMs;
   }
   const exp = Math.min(baseDelayMs * Math.pow(2, attempt), maxDelayMs);
-  // Deterministic-safe jitter between 0.75x and 1.0x to avoid thundering herds.
+  // Bounded jitter between 0.75x and 1.0x to avoid thundering herds.
   const jitter = 0.75 + Math.random() * 0.25;
   return Math.round(exp * jitter);
 }
@@ -92,46 +93,44 @@ function computeBackoffMs(
 export class HttpTransport {
   readonly baseUrl: string;
   readonly gatewayBaseUrl: string;
-  private readonly apiKey: string;
-  private readonly fetchImpl: typeof globalThis.fetch;
-  private readonly maxRetries: number;
-  private readonly retryBaseDelayMs: number;
-  private readonly retryMaxDelayMs: number;
-  private readonly defaultTimeoutMs: number;
-  private readonly userAgent: string;
+  #apiKey: string;
+  #fetchImpl: typeof globalThis.fetch;
+  #maxRetries: number;
+  #retryBaseDelayMs: number;
+  #retryMaxDelayMs: number;
+  #defaultTimeoutMs: number;
+  #userAgent: string;
 
   constructor(options: FlyMyAIClientOptions) {
     if (!options.apiKey || options.apiKey.trim().length === 0) {
       throw new FlyMyAIError("FlyMyAI client requires a non-empty apiKey.");
     }
-    this.apiKey = options.apiKey.trim();
+    this.#apiKey = options.apiKey.trim();
     this.baseUrl = normalizeBaseUrl(options.baseUrl ?? DEFAULT_BASE_URL);
     this.gatewayBaseUrl = normalizeBaseUrl(options.gatewayBaseUrl ?? DEFAULT_GATEWAY_BASE_URL);
     const fetchFn = options.fetch ?? globalThis.fetch;
     if (typeof fetchFn !== "function") {
       throw new FlyMyAIError("Global fetch is unavailable; pass a custom fetch implementation.");
     }
-    this.fetchImpl = fetchFn;
-    this.maxRetries = Math.max(0, options.maxRetries ?? 2);
-    this.retryBaseDelayMs = Math.max(10, options.retryBaseDelayMs ?? 300);
-    this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, options.retryMaxDelayMs ?? 8000);
-    this.defaultTimeoutMs = Math.max(100, options.timeoutMs ?? 60_000);
-    this.userAgent = options.userAgent ?? `@flymyai/sdk/${SDK_VERSION}`;
-  }
-
-  getApiKeyForGateway(): string {
-    return this.apiKey;
+    this.#fetchImpl = fetchFn;
+    this.#maxRetries = Math.max(0, options.maxRetries ?? 2);
+    this.#retryBaseDelayMs = Math.max(10, options.retryBaseDelayMs ?? 300);
+    this.#retryMaxDelayMs = Math.max(this.#retryBaseDelayMs, options.retryMaxDelayMs ?? 8000);
+    this.#defaultTimeoutMs = Math.max(100, options.timeoutMs ?? 60_000);
+    this.#userAgent = options.userAgent ?? `@flymyai/sdk/${SDK_VERSION}`;
   }
 
   async request<T>(spec: HttpRequestSpec): Promise<T> {
     const url = buildUrl(this.baseUrl, spec.path, spec.query);
     const opts = spec.options;
-    const timeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
+    const timeoutMs = opts?.timeoutMs ?? this.#defaultTimeoutMs;
     const idempotencyKey =
       opts?.idempotencyKey ?? (spec.requireIdempotencyKey ? generateIdempotencyKey() : undefined);
 
     if (idempotencyKey !== undefined && !/^[\x21-\x7e]{1,255}$/.test(idempotencyKey)) {
-      throw new FlyMyAIError("Idempotency-Key must be non-blank printable ASCII (1-255 chars).");
+      throw new FlyMyAIError("Idempotency-Key must be non-blank printable ASCII (1-255 chars).", {
+        idempotencyKey,
+      });
     }
 
     const canRetryMethod =
@@ -140,8 +139,8 @@ export class HttpTransport {
     for (let attempt = 0; ; attempt += 1) {
       const headers = new Headers();
       headers.set("Accept", "application/json");
-      headers.set("X-API-KEY", this.apiKey);
-      headers.set("User-Agent", this.userAgent);
+      headers.set("X-API-KEY", this.#apiKey);
+      headers.set("User-Agent", this.#userAgent);
       if (idempotencyKey !== undefined) {
         headers.set("Idempotency-Key", idempotencyKey);
       }
@@ -160,8 +159,14 @@ export class HttpTransport {
       }
 
       const controller = new AbortController();
+      let timedOut = false;
       const timeoutTimer = setTimeout(() => {
-        controller.abort(new FlyMyAITimeoutError(`Request to ${spec.path} timed out after ${timeoutMs} ms`));
+        timedOut = true;
+        controller.abort(
+          new FlyMyAITimeoutError(`Request to ${spec.path} timed out after ${timeoutMs} ms`, {
+            idempotencyKey,
+          }),
+        );
       }, timeoutMs);
 
       const onExternalAbort = (): void => {
@@ -175,65 +180,114 @@ export class HttpTransport {
         opts.signal.addEventListener("abort", onExternalAbort, { once: true });
       }
 
+      let got2xxHeaders = false;
       try {
         const init: RequestInit = {
           method: spec.method,
           headers,
+          redirect: "error",
           signal: controller.signal,
         };
         if (bodyInit !== undefined) {
           init.body = bodyInit;
         }
 
-        const response = await this.fetchImpl(url, init);
-        clearTimeout(timeoutTimer);
-        opts?.signal?.removeEventListener("abort", onExternalAbort);
-
+        const response = await this.#fetchImpl(url, init);
         if (response.status === 204) {
           return undefined as T;
         }
 
+        got2xxHeaders = response.ok;
         const contentType = response.headers.get("content-type") ?? "";
-        const parsedBody: unknown = contentType.includes("application/json")
-          ? await response.json().catch(() => null)
-          : await response.text().catch(() => "");
+        let parsedBody: unknown;
+        if (contentType.includes("application/json")) {
+          const text = await response.text();
+          try {
+            parsedBody = text.length > 0 ? (JSON.parse(text) as unknown) : null;
+          } catch {
+            parsedBody = null;
+          }
+        } else {
+          parsedBody = await response.text();
+        }
 
         if (response.ok) {
           return parsedBody as T;
         }
 
-        const err = createErrorFromResponse(response.status, parsedBody, response.headers, this.apiKey);
-        if (attempt < this.maxRetries && canRetryMethod && err.shouldRetry === true) {
-          const delay = computeBackoffMs(attempt, this.retryBaseDelayMs, this.retryMaxDelayMs, err.retryAfterMs);
+        const err = createErrorFromResponse(
+          response.status,
+          parsedBody,
+          response.headers,
+          this.#apiKey,
+          { idempotencyKey },
+        );
+        if (attempt < this.#maxRetries && canRetryMethod && err.shouldRetry === true) {
+          clearTimeout(timeoutTimer);
+          opts?.signal?.removeEventListener("abort", onExternalAbort);
+          const delay = computeBackoffMs(
+            attempt,
+            this.#retryBaseDelayMs,
+            this.#retryMaxDelayMs,
+            err.retryAfterMs,
+          );
           await sleep(delay, opts?.signal);
           continue;
         }
         throw err;
-      } catch (err) {
-        clearTimeout(timeoutTimer);
-        opts?.signal?.removeEventListener("abort", onExternalAbort);
-
+      } catch (rawErr) {
         if (opts?.signal?.aborted) {
-          throw err;
+          throw rawErr;
         }
+        const err = timedOut && !(rawErr instanceof FlyMyAITimeoutError)
+          ? new FlyMyAITimeoutError(`Request to ${spec.path} timed out after ${timeoutMs} ms`, {
+              idempotencyKey,
+              cause: rawErr,
+            })
+          : rawErr;
+
+        // Never retry after 2xx headers have arrived.
+        if (got2xxHeaders) {
+          if (err instanceof FlyMyAIError) {
+            throw err;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          throw new FlyMyAIError(
+            `Response body read failed for ${spec.method} ${spec.path}: ${redactSecrets(message, this.#apiKey)}`,
+            { idempotencyKey, shouldRetry: false, cause: err },
+          );
+        }
+
         if (err instanceof FlyMyAIError) {
-          if (attempt < this.maxRetries && canRetryMethod && err.shouldRetry === true) {
-            const delay = computeBackoffMs(attempt, this.retryBaseDelayMs, this.retryMaxDelayMs, err.retryAfterMs);
+          if (attempt < this.#maxRetries && canRetryMethod && err.shouldRetry === true) {
+            clearTimeout(timeoutTimer);
+            opts?.signal?.removeEventListener("abort", onExternalAbort);
+            const delay = computeBackoffMs(
+              attempt,
+              this.#retryBaseDelayMs,
+              this.#retryMaxDelayMs,
+              err.retryAfterMs,
+            );
             await sleep(delay, opts?.signal);
             continue;
           }
           throw err;
         }
-        if (attempt < this.maxRetries && canRetryMethod) {
-          const delay = computeBackoffMs(attempt, this.retryBaseDelayMs, this.retryMaxDelayMs);
+        if (attempt < this.#maxRetries && canRetryMethod) {
+          clearTimeout(timeoutTimer);
+          opts?.signal?.removeEventListener("abort", onExternalAbort);
+          const delay = computeBackoffMs(attempt, this.#retryBaseDelayMs, this.#retryMaxDelayMs);
           await sleep(delay, opts?.signal);
           continue;
         }
         const message = err instanceof Error ? err.message : String(err);
         throw new FlyMyAIError(
-          `Network error calling ${spec.method} ${spec.path}: ${redactSecrets(message, this.apiKey)}`,
-          { shouldRetry: true, cause: err },
+          `Network error calling ${spec.method} ${spec.path}: ${redactSecrets(message, this.#apiKey)}`,
+          { idempotencyKey, shouldRetry: true, cause: err },
         );
+      } finally {
+        clearTimeout(timeoutTimer);
+        opts?.signal?.removeEventListener("abort", onExternalAbort);
       }
     }
   }

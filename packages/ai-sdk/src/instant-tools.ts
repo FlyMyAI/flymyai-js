@@ -1,5 +1,8 @@
 import type { CustomToolCallResponse, FlyMyAI, RequestOptions } from "@flymyai/sdk";
 
+export const VERCEL_AI_SCHEMA_SYMBOL = Symbol.for("vercel.ai.schema");
+export const VERCEL_AI_VALIDATOR_SYMBOL = Symbol.for("vercel.ai.validator");
+
 export interface JsonSchemaObject {
   type: "object";
   properties: Record<string, Record<string, unknown>>;
@@ -8,18 +11,76 @@ export interface JsonSchemaObject {
 }
 
 /**
- * Portable tool definition compatible with Vercel AI SDK (v4/v5/v6) and eve tools.
- * Both `inputSchema` (AI SDK v5/v6) and `parameters` (AI SDK v4 / OpenAI) carry
- * the exact JSON Schema object.
+ * Schema wrapper recognized natively by Vercel AI SDK `asSchema()` across v4, v5, and v6
+ * without requiring `ai` or `zod` as runtime dependencies.
  */
-export interface FlyMyAIInstantToolDefinition<TInput extends Record<string, unknown> = Record<string, unknown>> {
+export interface VercelAISchema<TInput = Record<string, unknown>> {
+  readonly [VERCEL_AI_SCHEMA_SYMBOL]: true;
+  readonly [VERCEL_AI_VALIDATOR_SYMBOL]: true;
+  readonly _type?: TInput | undefined;
+  readonly jsonSchema: JsonSchemaObject;
+  readonly validate: undefined;
+}
+
+export function toVercelAISchema<TInput = Record<string, unknown>>(
+  jsonSchema: JsonSchemaObject,
+): VercelAISchema<TInput> {
+  return {
+    [VERCEL_AI_SCHEMA_SYMBOL]: true,
+    [VERCEL_AI_VALIDATOR_SYMBOL]: true,
+    _type: undefined,
+    jsonSchema,
+    validate: undefined,
+  };
+}
+
+/**
+ * Execution options accepting either Vercel AI SDK's `ToolExecutionOptions` (`abortSignal`)
+ * or `@flymyai/sdk`'s `RequestOptions` (`signal`, `idempotencyKey`, `timeoutMs`, `headers`).
+ */
+export interface InstantToolExecuteOptions extends RequestOptions {
+  toolCallId?: string | undefined;
+  messages?: unknown[] | undefined;
+  abortSignal?: AbortSignal | undefined;
+}
+
+function normalizeExecuteOptions(options?: InstantToolExecuteOptions): RequestOptions | undefined {
+  if (!options) {
+    return undefined;
+  }
+  const signal = options.signal ?? options.abortSignal;
+  const out: RequestOptions = {};
+  if (signal !== undefined) {
+    out.signal = signal;
+  }
+  if (options.idempotencyKey !== undefined) {
+    out.idempotencyKey = options.idempotencyKey;
+  }
+  if (options.timeoutMs !== undefined) {
+    out.timeoutMs = options.timeoutMs;
+  }
+  if (options.headers !== undefined) {
+    out.headers = options.headers;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Portable tool definition compatible with Vercel AI SDK (v4, v5, v6) and eve tools.
+ * Both `inputSchema` (AI SDK v5/v6) and `parameters` (AI SDK v4) carry a
+ * `Symbol.for("vercel.ai.schema")`-tagged schema accepted directly by `generateText` / `streamText`.
+ */
+export interface FlyMyAIInstantToolDefinition<
+  TInput extends Record<string, unknown> = Record<string, unknown>,
+> {
   readonly name: string;
   readonly toolkit: string;
   readonly action: string;
   readonly description: string;
-  readonly inputSchema: JsonSchemaObject;
-  readonly parameters: JsonSchemaObject;
-  execute(input: TInput, options?: RequestOptions): Promise<CustomToolCallResponse>;
+  readonly rawSchema: JsonSchemaObject;
+  readonly inputSchema: VercelAISchema<TInput>;
+  readonly parameters: VercelAISchema<TInput>;
+  execute(input: TInput, options?: InstantToolExecuteOptions): Promise<CustomToolCallResponse>;
 }
 
 export type BuiltinInstantToolKey =
@@ -50,9 +111,11 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
       type: "object",
       properties: {
         query: { type: "string", description: "Search query string." },
+        mode: { type: "string", enum: ["pro", "realtime"], description: "Retrieval mode." },
+        max_results: { type: "integer", minimum: 1, maximum: 50 },
       },
       required: ["query"],
-      additionalProperties: true,
+      additionalProperties: false,
     },
   },
   firecrawl_scrape: {
@@ -69,10 +132,10 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
           items: { type: "string" },
           description: "Output formats, e.g. ['markdown'].",
         },
-        onlyMainContent: { type: "boolean", description: "Strip boilerplate nav/footer." },
+        only_main_content: { type: "boolean", description: "Strip boilerplate nav/footer." },
       },
       required: ["url"],
-      additionalProperties: true,
+      additionalProperties: false,
     },
   },
   firecrawl_search: {
@@ -85,9 +148,10 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
       properties: {
         query: { type: "string", description: "Search query." },
         limit: { type: "integer", description: "Maximum number of results." },
+        location: { type: "string", description: "Optional geo location, e.g. 'Germany'." },
       },
       required: ["query"],
-      additionalProperties: true,
+      additionalProperties: false,
     },
   },
   tavily_search: {
@@ -103,7 +167,7 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
         max_results: { type: "integer", minimum: 1, maximum: 20 },
       },
       required: ["query"],
-      additionalProperties: true,
+      additionalProperties: false,
     },
   },
   dataforseo_serp: {
@@ -115,12 +179,13 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
       type: "object",
       properties: {
         keyword: { type: "string", description: "Keyword to look up in Google SERP." },
+        target_domain: { type: "string", description: "Optional bare domain to check rank for." },
         location_name: { type: "string", description: "Location name, e.g. 'United States'." },
         language_name: { type: "string", description: "Language name, e.g. 'English'." },
         depth: { type: "integer", minimum: 1, maximum: 100 },
       },
       required: ["keyword"],
-      additionalProperties: true,
+      additionalProperties: false,
     },
     mapArgs: (input) => ({
       location_name: "United States",
@@ -139,9 +204,10 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
         text: { type: "string", description: "Text to speak." },
         voice_id: { type: "string", description: "Optional ElevenLabs voice ID." },
         model_id: { type: "string", description: "Optional ElevenLabs model ID." },
+        output_format: { type: "string", description: "Output format, e.g. 'mp3_44100_128'." },
       },
       required: ["text"],
-      additionalProperties: true,
+      additionalProperties: false,
     },
   },
   whisper_transcribe: {
@@ -154,24 +220,36 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
       properties: {
         audio_url: { type: "string", description: "URL of the audio file to transcribe." },
         language: { type: "string", description: "Optional ISO language hint." },
+        prompt: { type: "string", description: "Optional style or vocabulary hint." },
+        task: { type: "string", enum: ["transcribe", "translate"] },
       },
       required: ["audio_url"],
-      additionalProperties: true,
+      additionalProperties: false,
     },
   },
   browser_use_run: {
     toolkit: "browser_use",
-    action: "run_task",
+    action: "run_browser_task",
     description:
-      "Execute a managed cloud browser automation task via FlyMy.AI Instant Browser Use MCP (no Browserbase account).",
+      "Execute a managed cloud browser automation task via FlyMy.AI Browser Use MCP (requires execution_id and a saved browser_use connection when called directly).",
     schema: {
       type: "object",
       properties: {
         task: { type: "string", description: "Natural-language instructions for the cloud browser." },
-        profile_id: { type: "string", description: "Optional Saved Browser Profile ID for authenticated sites." },
+        allowed_domains: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional navigation hint domains.",
+        },
+        max_cost_usd: {
+          type: "number",
+          minimum: 0.01,
+          maximum: 10,
+          description: "Optional positive USD budget cap for this browser task.",
+        },
       },
       required: ["task"],
-      additionalProperties: true,
+      additionalProperties: false,
     },
   },
 };
@@ -182,35 +260,33 @@ export interface CustomInstantToolSpec {
   action: string;
   description: string;
   inputSchema: JsonSchemaObject;
-  connectionId?: string;
+  connectionId?: string | undefined;
+  executionId?: string | undefined;
 }
 
 export function flymyaiInstantTool(
   client: FlyMyAI,
   spec: CustomInstantToolSpec,
 ): FlyMyAIInstantToolDefinition {
+  const schema = toVercelAISchema(spec.inputSchema);
   return {
     name: spec.name,
     toolkit: spec.toolkit,
     action: spec.action,
     description: spec.description,
-    inputSchema: spec.inputSchema,
-    parameters: spec.inputSchema,
+    rawSchema: spec.inputSchema,
+    inputSchema: schema,
+    parameters: schema,
     execute: (input, options) =>
       client.tools.call(
-        spec.connectionId !== undefined
-          ? {
-              tool: spec.toolkit,
-              action: spec.action,
-              arguments: input,
-              connection_id: spec.connectionId,
-            }
-          : {
-              tool: spec.toolkit,
-              action: spec.action,
-              arguments: input,
-            },
-        options,
+        {
+          tool: spec.toolkit,
+          action: spec.action,
+          arguments: input,
+          ...(spec.connectionId !== undefined ? { connection_id: spec.connectionId } : {}),
+          ...(spec.executionId !== undefined ? { execution_id: spec.executionId } : {}),
+        },
+        normalizeExecuteOptions(options),
       ),
   };
 }
@@ -222,13 +298,15 @@ export function flymyaiInstantTools<K extends BuiltinInstantToolKey>(
   const out = {} as Record<K, FlyMyAIInstantToolDefinition>;
   for (const key of keys) {
     const preset = PRESETS[key];
+    const schema = toVercelAISchema(preset.schema);
     out[key] = {
       name: key,
       toolkit: preset.toolkit,
       action: preset.action,
       description: preset.description,
-      inputSchema: preset.schema,
-      parameters: preset.schema,
+      rawSchema: preset.schema,
+      inputSchema: schema,
+      parameters: schema,
       execute: (input, options) => {
         const mapped = preset.mapArgs ? preset.mapArgs(input) : input;
         return client.tools.call(
@@ -237,7 +315,7 @@ export function flymyaiInstantTools<K extends BuiltinInstantToolKey>(
             action: preset.action,
             arguments: mapped,
           },
-          options,
+          normalizeExecuteOptions(options),
         );
       },
     };

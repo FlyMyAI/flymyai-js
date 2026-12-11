@@ -1,11 +1,18 @@
-import { FlyMyAIError, FlyMyAISSEParseError } from "./errors.js";
+import { FlyMyAIError, FlyMyAISSEParseError, redactSecrets } from "./errors.js";
+
+const MAX_PARSE_ERROR_PREVIEW_CHARS = 200;
 
 /**
- * Zero-dependency WHATWG Server-Sent Events parser for UTF-8 JSON data streams.
- * Preserves multi-byte UTF-8 sequences split across chunks and cancels the
- * underlying stream reader cleanly if the consumer stops early.
+ * Zero-dependency linear-time WHATWG Server-Sent Events parser for UTF-8 JSON data streams.
+ * - Preserves multi-byte UTF-8 sequences split across chunks
+ * - Scans each byte once via incremental scanOffset (O(n) even on multi-MB frames)
+ * - Follows WHATWG EOF semantics: unterminated trailing data without a blank line is not dispatched
+ * - Cancels the underlying reader cleanly on early break or AbortSignal abort
  */
-export async function* parseJsonSseStream(response: Response): AsyncGenerator<unknown> {
+export async function* parseJsonSseStream(
+  response: Response,
+  signal?: AbortSignal,
+): AsyncGenerator<unknown> {
   const reader = response.body?.getReader();
   if (!reader) {
     throw new FlyMyAIError("Failed to read response stream.");
@@ -13,8 +20,21 @@ export async function* parseJsonSseStream(response: Response): AsyncGenerator<un
 
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let scanOffset = 0;
   let dataLines: string[] = [];
   let finished = false;
+
+  const onAbort = (): void => {
+    void reader.cancel(signal?.reason).catch(() => undefined);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel(signal.reason).catch(() => undefined);
+      reader.releaseLock();
+      throw signal.reason ?? new FlyMyAIError("Request aborted");
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   const parseDispatchedEvent = (): unknown => {
     const raw = dataLines.join("\n");
@@ -22,13 +42,27 @@ export async function* parseJsonSseStream(response: Response): AsyncGenerator<un
     try {
       return JSON.parse(raw) as unknown;
     } catch (cause) {
-      throw new FlyMyAISSEParseError(`Failed to parse SSE data: ${raw}`, { cause });
+      const preview =
+        raw.length > MAX_PARSE_ERROR_PREVIEW_CHARS
+          ? `${raw.slice(0, MAX_PARSE_ERROR_PREVIEW_CHARS)}...(truncated)`
+          : raw;
+      throw new FlyMyAISSEParseError(
+        `Failed to parse SSE data: ${redactSecrets(preview)}`,
+        { cause },
+      );
     }
   };
 
   try {
     while (true) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new FlyMyAIError("Request aborted");
+      }
       const { done, value } = await reader.read();
+      if (signal?.aborted) {
+        throw signal.reason ?? new FlyMyAIError("Request aborted");
+      }
+
       const chunk = done
         ? decoder.decode()
         : decoder.decode(value, { stream: true });
@@ -36,27 +70,22 @@ export async function* parseJsonSseStream(response: Response): AsyncGenerator<un
         buffer += chunk;
       }
 
-      // Normalize \r\n and standalone \r (wait if trailing \r might precede \n).
-      let cursor = 0;
-      while (cursor < buffer.length) {
-        const lf = buffer.indexOf("\n", cursor);
-        const cr = buffer.indexOf("\r", cursor);
-        let nl = -1;
-        let skip = 1;
-        if (cr !== -1 && (lf === -1 || cr < lf)) {
-          if (cr === buffer.length - 1 && !done) {
-            break;
-          }
-          nl = cr;
-          skip = buffer[cr + 1] === "\n" ? 2 : 1;
-        } else if (lf !== -1) {
-          nl = lf;
-        } else {
+      let lineStart = 0;
+      let i = scanOffset;
+      while (i < buffer.length) {
+        const ch = buffer.charCodeAt(i);
+        if (ch !== 10 && ch !== 13) {
+          i += 1;
+          continue;
+        }
+        // Defer a trailing \r until next chunk so \r\n is treated as one newline.
+        if (ch === 13 && i === buffer.length - 1 && !done) {
           break;
         }
-
-        const line = buffer.slice(cursor, nl);
-        cursor = nl + skip;
+        const line = buffer.slice(lineStart, i);
+        const skip = ch === 13 && i + 1 < buffer.length && buffer.charCodeAt(i + 1) === 10 ? 2 : 1;
+        i += skip;
+        lineStart = i;
 
         if (line.length === 0) {
           if (dataLines.length > 0) {
@@ -72,22 +101,23 @@ export async function* parseJsonSseStream(response: Response): AsyncGenerator<un
           dataLines.push(rest.startsWith(" ") ? rest.slice(1) : rest);
         }
       }
-      buffer = buffer.slice(cursor);
+
+      if (lineStart > 0) {
+        buffer = buffer.slice(lineStart);
+        scanOffset = i - lineStart;
+      } else {
+        scanOffset = i;
+      }
 
       if (done) {
-        if (buffer.length > 0 && buffer.startsWith("data:")) {
-          const rest = buffer.slice(5);
-          dataLines.push(rest.startsWith(" ") ? rest.slice(1) : rest);
-          buffer = "";
-        }
-        if (dataLines.length > 0) {
-          yield parseDispatchedEvent();
-        }
+        // Per WHATWG EventSource spec, an event is only dispatched on a blank line;
+        // any unterminated trailing line or unflushed dataLines at EOF is discarded.
         finished = true;
         return;
       }
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     if (!finished) {
       await reader.cancel().catch(() => undefined);
     }

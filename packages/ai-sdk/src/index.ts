@@ -1,13 +1,18 @@
 export {
   BUILTIN_INSTANT_TOOL_KEYS,
+  VERCEL_AI_SCHEMA_SYMBOL,
+  VERCEL_AI_VALIDATOR_SYMBOL,
   flymyaiInstantTool,
   flymyaiInstantTools,
+  toVercelAISchema,
 } from "./instant-tools.js";
 export type {
   BuiltinInstantToolKey,
   CustomInstantToolSpec,
   FlyMyAIInstantToolDefinition,
+  InstantToolExecuteOptions,
   JsonSchemaObject,
+  VercelAISchema,
 } from "./instant-tools.js";
 export { getFlyMyAIGatewayConfig, parseFlyMyCostHeader } from "./gateway.js";
 export type {
@@ -24,5 +29,7 @@ export {
 export type {
   MissingSlotInfo,
   NextAgentHandlerOptions,
+  NextBeforeRunContext,
   NextConnectHandlerOptions,
+  NextResourceSetSelection,
 } from "./next.js";

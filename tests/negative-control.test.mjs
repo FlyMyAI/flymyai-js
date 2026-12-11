@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateRequestAgainstOpenAPI } from "./_openapi-validator.mjs";
+import {
+  validateRequestAgainstOpenAPI,
+  validateResponseAgainstOpenAPI,
+} from "./_openapi-validator.mjs";
 
 test("negative control: contract validator catches unknown path", () => {
   assert.throws(
@@ -10,7 +13,7 @@ test("negative control: contract validator catches unknown path", () => {
         url: "https://backend.flymy.ai/api/v1/agents/does-not-exist/",
         headers: { "X-API-KEY": "fly-test" },
       }),
-    /not found in live schema/,
+    /not found in snapshot schema/,
   );
 });
 
@@ -63,5 +66,24 @@ test("negative control: contract validator catches unknown/typo body field", () 
         body: JSON.stringify({ external_user_id: "cust_1", external_uid_typo: "bad" }),
       }),
     /unknown body field 'external_uid_typo'/,
+  );
+});
+
+test("negative control: response validator rejects non-existent requires_connection field", () => {
+  assert.throws(
+    () =>
+      validateResponseAgainstOpenAPI("AgentAccessRequirement", {
+        public_id: "11111111-1111-4111-8111-111111111111",
+        agent_version: "22222222-2222-4222-8222-222222222222",
+        slot: "gmail",
+        toolkit_slug: "gmail",
+        adapter_provider: "composio",
+        requires_connection: true,
+        hosted_setup_supported: true,
+        policy: {},
+        created_at: "2026-12-11T00:00:00Z",
+        updated_at: "2026-12-11T00:00:00Z",
+      }),
+    /missing required response field 'connection_required'/,
   );
 });

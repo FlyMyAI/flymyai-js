@@ -1,105 +1,283 @@
-# FlyMy.AI JavaScript / TypeScript SDK Monorepo
+# FlyMyAI SDK (`flymyai-js-client` & TypeScript Monorepo)
 
-Official TypeScript SDK monorepo for FlyMy.AI Serverless Agents, Instant MCP tools, Multi-Tenant Embedded Deployments, Vercel AI SDK / Next.js integration, and Model Inference.
-
-## Packages
-
-| Package | Directory | Purpose |
-| --- | --- | --- |
-| **`@flymyai/sdk`** | [`packages/sdk`](./packages/sdk) | Main zero-dependency TypeScript SDK for Agents, Deployments, Compilations (Freeze / `setLive`), Executions, Instant MCP tools, Scoped Resource Sets, Files, and Model Predictions (`predict`, `stream`, `predictAsync`, `openApiSchema`). |
-| **`@flymyai/ai-sdk`** | [`packages/ai-sdk`](./packages/ai-sdk) | Drop-in adapters for Vercel AI SDK, Next.js App Router (`@flymyai/ai-sdk/next`), `flymyaiInstantTools()`, and 0%-markup Model Gateway pass-through. |
-| **`flymyai-js-client`** | root (`.`) | Legacy model predictions client (`0.3.0`), preserved unchanged for existing consumers. |
+> **Looking for Serverless Agents, Instant MCP tools, or Vercel AI SDK / Next.js adapters?**
+> This repository also contains the modular workspace packages:
+> - [`@flymyai/sdk`](./packages/sdk/README.md) - Zero-dependency TypeScript SDK for Agents, Deployments, Compilations, Instant MCP tools, and Model Predictions.
+> - [`@flymyai/ai-sdk`](./packages/ai-sdk/README.md) - Vercel AI SDK (v4/v5/v6), Next.js App Router (`@flymyai/ai-sdk/next`), and 0%-markup Model Gateway adapters.
+>
+> The root package documented below is **`flymyai-js-client`** (`0.3.0`), preserved unchanged for existing consumers.
 
 ---
 
-## Quickstart: `@flymyai/sdk`
+This repository contains the FlyMyAI SDK, a TypeScript library for interacting with the FlyMyAI API. It provides functionality for making predictions and streaming responses.
 
-```ts
-import { FlyMyAI } from "@flymyai/sdk";
+## Installation
 
-const flymy = new FlyMyAI({ apiKey: process.env.FLYMYAI_API_KEY! });
+To install the SDK, use npm or yarn:
 
-// 1. Run a zero-key Instant MCP tool
-const res = await flymy.tools.call({
-  tool: "keenable",
-  action: "keenable_search",
-  arguments: { query: "FlyMy.AI" },
-});
+```bash
+npm install flymyai-js-client
+```
 
-// 2. Run a deployed multi-tenant agent and wait for completion
-const run = await flymy.deployments.runAndWait(process.env.FLYMYAI_DEPLOYMENT_ID!, {
-  external_user_id: "cust_42",
-  variables: { domain: "linear.app" },
-});
+or
 
-// 3. Run or stream a FlyMy.AI model prediction (replaces flymyai-js-client)
-const prediction = await flymy.predictions.predict(
-  { prompt: "Studio product shot on warm linen", height: 1024, width: 1024 },
-  "flymyai/HiDream-I1-dev",
-);
+```bash
+yarn add flymyai-js-client
+```
 
-for await (const event of flymy.predictions.stream({ i_prompt: "Astronaut" }, "flymyai/SDTurboFMAAceleratedH100")) {
-  console.log(event.output_data?.output?.[0] ?? "");
+## Usage
+
+### Initialization
+
+To use the FlyMyAI SDK, you need to initialize it with your API key.
+
+```typescript
+import { FlyMyAI } from "flymyai-js-client";
+
+const client = new FlyMyAI({ apiKey: "YOUR_API_KEY" });
+```
+
+### Making Predictions
+
+You can make predictions by calling the `predict` method. Here's an example:
+
+```typescript
+const payload = {
+  prompt: "Funny cat with stupid dog",
+  height: 1024,
+  width: 1024,
+  num_inference_steps: 26,
+  guidance_scale: "0",
+  seed: 1654,
+  negative_prompt: "0",
+};
+
+const model = "flymyai/HiDream-I1-dev";
+const apiKey = process.env.FLYMYAI_API_KEY || "";
+
+const client = new FlyMyAI({ apiKey });
+
+try {
+  const result = await client.predict(payload, model);
+  console.log("Prediction result:", result.output_data["sample"][0]);
+} catch (error) {
+  console.error("Error making prediction:", error);
 }
 ```
 
-## Quickstart: `@flymyai/ai-sdk` (Vercel AI SDK & Next.js App Router)
+### Streaming Predictions
 
-```ts
-import { FlyMyAI } from "@flymyai/sdk";
-import { flymyaiInstantTools } from "@flymyai/ai-sdk";
+If you want to stream predictions, you can use the `stream` method. Here's how:
 
-const flymy = new FlyMyAI({ apiKey: process.env.FLYMYAI_API_KEY! });
-const tools = flymyaiInstantTools(flymy, [
-  "keenable_search",
-  "firecrawl_scrape",
-  "dataforseo_serp",
-  "elevenlabs_tts",
-]);
+```typescript
+const payload = {
+  i_prompt:
+    "An astronaut riding a rainbow unicorn, cinematic, dramatic, photorealistic",
+  i_negative_prompt: "Dark colors, gloomy atmosphere, horror",
+};
+
+const model = "flymyai/SDTurboFMAAceleratedH100";
+
+async function streamPredictions() {
+  try {
+    for await (const result of client.stream(payload, model)) {
+      console.log(
+        "Streaming result:",
+        (result.output_data?.output || [])[0] || ""
+      );
+    }
+  } catch (error) {
+    console.error("Error during streaming:", error);
+  }
+}
+
+streamPredictions();
 ```
 
-```ts
-// app/api/agent/route.ts
-import { FlyMyAI } from "@flymyai/sdk";
-import { createFlyMyAINextHandler } from "@flymyai/ai-sdk/next";
+### Retries and broken streams
 
-const flymy = new FlyMyAI({ apiKey: process.env.FLYMYAI_API_KEY! });
+Since 0.3.0 the client sends a request again the way the official OpenAI and Anthropic
+SDKs do:
 
-export const POST = createFlyMyAINextHandler({
-  client: flymy,
-  deploymentId: process.env.FLYMYAI_DEPLOYMENT_ID!,
-  getExternalUserId: async (req) => req.headers.get("x-customer-id"),
+- Only before the answer started: a connection error or timeout before the response
+  headers, or a status that allows it: 408, 409, 429 and every status from 500
+  (`maxRetries` extra attempts, default 2). A 400, 401, 404 or 422 is never re-sent.
+- The server decides when it says so: `x-should-retry: true|false` wins over the status,
+  and a JSON error body with `"retry_safe": false` stops it.
+- The wait honours `retry-after-ms` / `retry-after` up to two minutes, otherwise
+  exponential backoff from 0.5 s to 8 s with jitter. An attempt that times out
+  (`timeout`, default 600000 ms to the response headers) is aborted before the next one
+  starts, so two copies of a request never run at once.
+- A stream that has delivered an event is never sent again: the model may still be
+  running, and a second run would repeat the answer and its cost. A broken connection
+  throws `FlyMyAIStreamInterrupted` (`eventsReceived`), and an error event inside the
+  stream throws `FlyMyAIStreamError` (`data`); a status error throws `FlyMyAIAPIError`
+  (`status`, `body`, `headers`). All are `FlyMyAIError`s.
+- `asyncPredict(payload, model, { idempotencyKey })` sends one `Idempotency-Key` on every
+  attempt (yours, or one made for the call), so a submit sent again after a lost answer
+  replays the first job instead of starting a second paid one.
+
+```typescript
+import { FlyMyAI, FlyMyAIStreamInterrupted } from "flymyai-js-client";
+
+const client = new FlyMyAI({ apiKey: "YOUR_API_KEY", maxRetries: 2 });
+try {
+  for await (const result of client.stream<any>(payload, model)) {
+    console.log(result.output_data?.output?.[0] ?? "");
+  }
+} catch (error) {
+  if (error instanceof FlyMyAIStreamInterrupted) {
+    // Part of the answer arrived; retry the whole call yourself if a second run is fine.
+    console.error(`cut after ${error.eventsReceived} events`);
+  } else {
+    throw error;
+  }
+}
+```
+
+### Long-Running Predictions with Polling
+
+For operations requiring extended processing time, use `predictAsync` with polling:
+
+```typescript
+const client = new FlyMyAI({
+  apiKey: "YOUR_API_KEY",
 });
+
+const model = "flymyai/flux-schnell-lora";
+const payload = {
+  prompt: "a robotic funny cat with robotic stupid dog",
+  height: 1024,
+  width: 1024,
+  num_inference_steps: 4,
+  guidance_scale: "0",
+  seed: 1654,
+  lora_url:
+    "https://civitai.com/api/download/models/730973?type=Model&format=SafeTensor",
+  lora_scale: "0.9",
+};
+
+try {
+  const result = await client.predictAsync(payload, model, {
+    interval: 3000, // Poll every 3 seconds
+    signal: AbortSignal.timeout(3_600_000), // 1 hour timeout
+  });
+  console.log(
+    "Prediction URL:",
+    result.inference_responses[0].response.sample[0].url
+  );
+} catch (error) {
+  if (error instanceof FlyMyAIError) {
+    console.error("Prediction failed:", error.message);
+  }
+}
+```
+
+### Waiting for all requests to be completed
+
+```typescript
+import { FlyMyAI, AsyncPredictionResult } from "flymyai-js-client";
+
+async function main() {
+  const apiKey = process.env.FLYMYAI_API_KEY!;
+  const model = "flymyai/model-name";
+  const client = new FlyMyAI({ apiKey });
+
+  const payloads: Array<Record<string, any>> = Array.from(
+    { length: 9 },
+    () => ({
+      prompt: "a robotic funny cat with robotic stupid dog",
+      height: 1024,
+      width: 1024,
+      num_inference_steps: 4,
+      guidance_scale: "0",
+      seed: 1654,
+      lora_url:
+        "https://civitai.com/api/download/models/730973?type=Model&format=SafeTensor",
+      lora_scale: "0.9",
+    })
+  );
+
+  try {
+    const results = await Promise.all(
+      payloads.map((payload) =>
+        client.predictAsync<AsyncPredictionResult>(payload, model, {
+          interval: 3000,
+          signal: AbortSignal.timeout(36_000_000),
+        })
+      )
+    );
+
+    for (const result of results) {
+      const url = result.inference_responses?.[0]?.response?.sample?.[0]?.url;
+      if (url) {
+        console.log(url);
+      }
+    }
+  } catch (error) {
+    console.error("Error processing predictions:", error);
+  }
+}
+
+main().catch(console.error);
+```
+
+### Separately getting `predict_id` and the result of generation
+
+Get `predict_id`:
+
+```typescript
+try {
+  // Start the async prediction and get the prediction ID
+  const predictionId = await client.asyncPredict(payload, model);
+  console.log("Async prediction started. Prediction ID:", predictionId);
+} catch (error) {
+  if (error instanceof FlyMyAIError) {
+    console.error("Failed to start async prediction:", error.message);
+  } else {
+    console.error("Unknown error:", error);
+  }
+}
+```
+
+Retrieve the final results when ready:
+
+```typescript
+try {
+  const result = await client.checkAsyncResult(model, storedPredictionId);
+
+  if (result.status === "pending") {
+    console.log("Prediction is still processing");
+  } else {
+    console.log(
+      "Final prediction result:",
+      result.inference_responses[0].response.sample[0].url
+    );
+  }
+} catch (error) {
+  console.error("Error checking prediction status:", error);
+}
+```
+
+### Error Handling
+
+If an error occurs, a `FlyMyAIError` will be thrown:
+
+```typescript
+try {
+  const response = await flyMyAI.predict(payload, model);
+} catch (error) {
+  if (error instanceof FlyMyAIError) {
+    console.error("FlyMyAI error:", error.message);
+  } else {
+    console.error("Unknown error:", error);
+  }
+}
 ```
 
 ---
 
-## Retries and Stream Guarantees
-
-Both `@flymyai/sdk` (`client.predictions` and Agents HTTP calls) and `flymyai-js-client` (`0.3.0`) follow OpenAI and Anthropic SDK retry rules:
-
-- Retries happen only before an answer starts (connection error or timeout before headers, or status `408`, `409`, `429`, `>= 500`, up to `maxRetries`, default `2`). Statuses `400`, `401`, `404`, `422` are never retried.
-- `x-should-retry: true|false` and JSON `"retry_safe": false` (or `idempotency_key_reused` / `tool_outcome_unknown`) override status defaults.
-- `retry-after-ms` and `retry-after` are honoured up to 120 s; otherwise exponential backoff with jitter.
-- A stream that has already delivered at least one event is never automatically resent: a cut connection throws `FlyMyAIStreamInterrupted` (`eventsReceived`), and an error event throws `FlyMyAIStreamError` (`data`).
-- `predictions.asyncPredict` and `deployments.run` keep one stable `Idempotency-Key` across every retry attempt.
-
----
-
-## Legacy `flymyai-js-client`
-
-Existing installations of `flymyai-js-client` continue to work without changes:
-
-```ts
-import { FlyMyAI } from "flymyai-js-client";
-
-const client = new FlyMyAI({ apiKey: process.env.FLYMYAI_API_KEY! });
-const result = await client.predict({ prompt: "Funny cat" }, "flymyai/HiDream-I1-dev");
-```
-
----
-
-## Development & Verification
+## Monorepo Development
 
 ```bash
 npm install

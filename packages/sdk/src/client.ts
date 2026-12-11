@@ -37,15 +37,19 @@ const TERMINAL_EXECUTION_STATUSES = new Set<string>([
   "completed",
   "failed",
   "cancelled",
-  "awaiting_user",
-  "awaiting_user_setup",
-  "awaiting_approval",
+  "archived",
 ]);
 
 function encodeSegment(segment: string | number): string {
   const str = String(segment).trim();
-  if (str.length === 0) {
-    throw new FlyMyAIError("Path parameter cannot be empty.");
+  if (
+    str.length === 0 ||
+    str === "." ||
+    str === ".." ||
+    str.includes("/") ||
+    str.includes("\\")
+  ) {
+    throw new FlyMyAIError("Path parameter must be a non-empty single path segment.");
   }
   return encodeURIComponent(str);
 }
@@ -68,14 +72,28 @@ function waitDelay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function buildPollRequestOptions(options: WaitOptions): RequestOptions | undefined {
+  const out: RequestOptions = {};
+  if (options.signal !== undefined) {
+    out.signal = options.signal;
+  }
+  if (options.timeoutMs !== undefined) {
+    out.timeoutMs = options.timeoutMs;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export class DeploymentsResource {
-  constructor(
-    private readonly http: HttpTransport,
-    private readonly executions: ExecutionsResource,
-  ) {}
+  #http: HttpTransport;
+  #executions: ExecutionsResource;
+
+  constructor(http: HttpTransport, executions: ExecutionsResource) {
+    this.#http = http;
+    this.#executions = executions;
+  }
 
   list(params?: { cursor?: string }, options?: RequestOptions): Promise<PaginatedResponse<AgentDeployment>> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: "/api/v1/agents/deployments/",
       query: params?.cursor !== undefined ? { cursor: params.cursor } : undefined,
@@ -84,7 +102,7 @@ export class DeploymentsResource {
   }
 
   get(publicId: string, options?: RequestOptions): Promise<AgentDeployment> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: `/api/v1/agents/deployments/${encodeSegment(publicId)}/`,
       options,
@@ -92,7 +110,7 @@ export class DeploymentsResource {
   }
 
   create(input: CreateDeploymentInput, options?: RequestOptions): Promise<AgentDeployment> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: "/api/v1/agents/deployments/",
       body: input,
@@ -105,7 +123,7 @@ export class DeploymentsResource {
     input: PublishDeploymentInput,
     options?: RequestOptions,
   ): Promise<DeploymentPreflightResponse> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/deployments/${encodeSegment(publicId)}/preflight/`,
       body: input,
@@ -118,7 +136,7 @@ export class DeploymentsResource {
     input: PublishDeploymentInput,
     options?: RequestOptions,
   ): Promise<AgentDeployment> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/deployments/${encodeSegment(publicId)}/publish/`,
       body: input,
@@ -131,7 +149,7 @@ export class DeploymentsResource {
     params?: { externalUserId?: string },
     options?: RequestOptions,
   ): Promise<DeploymentAccessResponse> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: `/api/v1/agents/deployments/${encodeSegment(publicId)}/access/`,
       query:
@@ -147,7 +165,7 @@ export class DeploymentsResource {
     input: ConnectSessionInput,
     options?: RequestOptions,
   ): Promise<ConnectSessionResponse> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/deployments/${encodeSegment(publicId)}/connect-session/`,
       body: input,
@@ -160,7 +178,7 @@ export class DeploymentsResource {
     input: DeploymentRunInput,
     options?: RequestOptions,
   ): Promise<AgentExecutionDetail> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/deployments/${encodeSegment(publicId)}/run/`,
       body: input,
@@ -175,18 +193,21 @@ export class DeploymentsResource {
     options?: RequestOptions & WaitOptions,
   ): Promise<AgentExecutionDetail> {
     const started = await this.run(publicId, input, options);
-    return this.executions.wait(started.id, options);
+    return this.#executions.wait(started.id, options);
   }
 }
 
 export class CompilationsResource {
-  constructor(
-    private readonly http: HttpTransport,
-    private readonly executions: ExecutionsResource,
-  ) {}
+  #http: HttpTransport;
+  #executions: ExecutionsResource;
+
+  constructor(http: HttpTransport, executions: ExecutionsResource) {
+    this.#http = http;
+    this.#executions = executions;
+  }
 
   list(options?: RequestOptions): Promise<AgentScriptCompilation[] | PaginatedResponse<AgentScriptCompilation>> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: "/api/v1/agents/compilations/",
       options,
@@ -194,7 +215,7 @@ export class CompilationsResource {
   }
 
   get(id: number | string, options?: RequestOptions): Promise<AgentScriptCompilation> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: `/api/v1/agents/compilations/${encodeSegment(id)}/`,
       options,
@@ -206,7 +227,7 @@ export class CompilationsResource {
     input: FreezeInstructionInput = {},
     options?: RequestOptions,
   ): Promise<AgentScriptCompilation> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/compilations/freeze-instruction/${encodeSegment(executionId)}/`,
       body: input,
@@ -216,7 +237,7 @@ export class CompilationsResource {
   }
 
   setLive(id: number | string, options?: RequestOptions): Promise<AgentScriptCompilation> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/compilations/${encodeSegment(id)}/set-live/`,
       body: {},
@@ -229,7 +250,7 @@ export class CompilationsResource {
     input: RunInstructionInput = {},
     options?: RequestOptions,
   ): Promise<AgentExecutionDetail> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/compilations/live/${encodeSegment(agentId)}/run-instruction/`,
       body: input,
@@ -244,7 +265,7 @@ export class CompilationsResource {
     options?: RequestOptions & WaitOptions,
   ): Promise<AgentExecutionDetail> {
     const started = await this.runLive(agentId, input, options);
-    return this.executions.wait(started.id, options);
+    return this.#executions.wait(started.id, options);
   }
 
   runVersion(
@@ -252,7 +273,7 @@ export class CompilationsResource {
     input: RunInstructionInput = {},
     options?: RequestOptions,
   ): Promise<AgentExecutionDetail> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/compilations/${encodeSegment(compilationId)}/run-instruction/`,
       body: input,
@@ -263,10 +284,14 @@ export class CompilationsResource {
 }
 
 export class ExecutionsResource {
-  constructor(private readonly http: HttpTransport) {}
+  #http: HttpTransport;
+
+  constructor(http: HttpTransport) {
+    this.#http = http;
+  }
 
   get(publicId: string, options?: RequestOptions): Promise<AgentExecutionDetail> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: `/api/v1/agents/executions/${encodeSegment(publicId)}/`,
       options,
@@ -278,7 +303,7 @@ export class ExecutionsResource {
     params?: { view?: string },
     options?: RequestOptions,
   ): Promise<AgentExecutionStatus> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: `/api/v1/agents/executions/${encodeSegment(publicId)}/status/`,
       query: params?.view !== undefined ? { view: params.view } : undefined,
@@ -289,24 +314,25 @@ export class ExecutionsResource {
   async wait(publicId: string, options: WaitOptions = {}): Promise<AgentExecutionDetail> {
     const initialInterval = Math.max(50, options.pollIntervalMs ?? 500);
     const maxInterval = Math.max(initialInterval, options.maxPollIntervalMs ?? 3000);
-    const timeoutMs = Math.max(100, options.timeoutMs ?? 300_000);
-    const deadline = Date.now() + timeoutMs;
+    const waitTimeoutMs = Math.max(100, options.waitTimeoutMs ?? 300_000);
+    const deadline = Date.now() + waitTimeoutMs;
+    const reqOpts = buildPollRequestOptions(options);
 
     let interval = initialInterval;
     for (;;) {
-      const current = await this.status(
-        publicId,
-        undefined,
-        options.signal ? { signal: options.signal } : undefined,
-      );
+      const current = await this.status(publicId, { view: "bounded_v1" }, reqOpts);
       options.onStatus?.(current);
 
-      if (TERMINAL_EXECUTION_STATUSES.has(current.status)) {
-        return this.get(publicId, options.signal ? { signal: options.signal } : undefined);
+      const isDone =
+        current.poll_complete === true ||
+        current.is_settled === true ||
+        TERMINAL_EXECUTION_STATUSES.has(current.status);
+      if (isDone) {
+        return this.get(publicId, reqOpts);
       }
       if (Date.now() >= deadline) {
         throw new FlyMyAITimeoutError(
-          `Execution ${publicId} did not reach a terminal status within ${timeoutMs} ms (last status: ${current.status})`,
+          `Execution ${publicId} did not reach a settled status within ${waitTimeoutMs} ms (last status: ${current.status})`,
         );
       }
       const remaining = deadline - Date.now();
@@ -320,7 +346,7 @@ export class ExecutionsResource {
     params?: { costOptions?: boolean },
     options?: RequestOptions,
   ): Promise<ExecutionPriceResponse> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: `/api/v1/agents/executions/${encodeSegment(publicId)}/prices/`,
       query: params?.costOptions !== undefined ? { cost_options: params.costOptions } : undefined,
@@ -329,7 +355,7 @@ export class ExecutionsResource {
   }
 
   timeline(publicId: string, options?: RequestOptions): Promise<RunTimelineResponse> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: `/api/v1/agents/executions/${encodeSegment(publicId)}/timeline/`,
       options,
@@ -341,7 +367,7 @@ export class ExecutionsResource {
     input: AppendMessageInput,
     options?: RequestOptions,
   ): Promise<AppendMessageResponse> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/executions/${encodeSegment(publicId)}/append-message/`,
       body: input,
@@ -351,7 +377,7 @@ export class ExecutionsResource {
   }
 
   cancel(publicId: string, options?: RequestOptions): Promise<Record<string, unknown>> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/executions/${encodeSegment(publicId)}/cancel/`,
       body: {},
@@ -361,13 +387,17 @@ export class ExecutionsResource {
 }
 
 export class ToolsResource {
-  constructor(private readonly http: HttpTransport) {}
+  #http: HttpTransport;
+
+  constructor(http: HttpTransport) {
+    this.#http = http;
+  }
 
   list(
     params?: { mcpTool?: string; alias?: string; cursor?: string },
     options?: RequestOptions,
   ): Promise<UserMcpTool[] | PaginatedResponse<UserMcpTool>> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: "/api/v1/agents/tools/",
       query: {
@@ -380,7 +410,7 @@ export class ToolsResource {
   }
 
   available(options?: RequestOptions): Promise<AvailableMcpTool[]> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: "/api/v1/agents/tools/available/",
       options,
@@ -388,7 +418,7 @@ export class ToolsResource {
   }
 
   add(input: CreateUserMcpToolInput, options?: RequestOptions): Promise<UserMcpTool> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: "/api/v1/agents/tools/",
       body: input,
@@ -397,7 +427,7 @@ export class ToolsResource {
   }
 
   remove(toolId: number | string, options?: RequestOptions): Promise<void> {
-    return this.http.request({
+    return this.#http.request({
       method: "DELETE",
       path: `/api/v1/agents/tools/${encodeSegment(toolId)}/`,
       options,
@@ -405,7 +435,7 @@ export class ToolsResource {
   }
 
   call(input: CustomToolCallInput, options?: RequestOptions): Promise<CustomToolCallResponse> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: "/api/v1/agents/custom-tools/call/",
       body: input,
@@ -416,10 +446,14 @@ export class ToolsResource {
 }
 
 export class McpResourceSetsResource {
-  constructor(private readonly http: HttpTransport) {}
+  #http: HttpTransport;
+
+  constructor(http: HttpTransport) {
+    this.#http = http;
+  }
 
   list(params?: { cursor?: string }, options?: RequestOptions): Promise<PaginatedResponse<McpResourceSet>> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: "/api/v1/agents/mcp-resource-sets/",
       query: params?.cursor !== undefined ? { cursor: params.cursor } : undefined,
@@ -428,7 +462,7 @@ export class McpResourceSetsResource {
   }
 
   get(publicId: string, options?: RequestOptions): Promise<McpResourceSet> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: `/api/v1/agents/mcp-resource-sets/${encodeSegment(publicId)}/`,
       options,
@@ -436,7 +470,7 @@ export class McpResourceSetsResource {
   }
 
   create(input: CreateMcpResourceSetInput, options?: RequestOptions): Promise<McpResourceSet> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: "/api/v1/agents/mcp-resource-sets/",
       body: input,
@@ -450,7 +484,7 @@ export class McpResourceSetsResource {
     input: ReplaceMcpResourceSetMembersInput,
     options?: RequestOptions,
   ): Promise<McpResourceSet> {
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: `/api/v1/agents/mcp-resource-sets/${encodeSegment(publicId)}/replace-members/`,
       body: input,
@@ -459,7 +493,7 @@ export class McpResourceSetsResource {
   }
 
   remove(publicId: string, options?: RequestOptions): Promise<void> {
-    return this.http.request({
+    return this.#http.request({
       method: "DELETE",
       path: `/api/v1/agents/mcp-resource-sets/${encodeSegment(publicId)}/`,
       options,
@@ -468,10 +502,14 @@ export class McpResourceSetsResource {
 }
 
 export class ModelsResource {
-  constructor(private readonly http: HttpTransport) {}
+  #http: HttpTransport;
+
+  constructor(http: HttpTransport) {
+    this.#http = http;
+  }
 
   listLlms(options?: RequestOptions): Promise<Record<string, unknown> | unknown[]> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: "/api/v1/agents/llm-models/",
       options,
@@ -479,7 +517,7 @@ export class ModelsResource {
   }
 
   listMedia(options?: RequestOptions): Promise<Record<string, unknown> | unknown[]> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: "/api/v1/agents/media-models/",
       options,
@@ -487,7 +525,7 @@ export class ModelsResource {
   }
 
   listWebSearchEngines(options?: RequestOptions): Promise<Record<string, unknown> | unknown[]> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: "/api/v1/agents/web-search-engines/",
       options,
@@ -496,7 +534,11 @@ export class ModelsResource {
 }
 
 export class FilesResource {
-  constructor(private readonly http: HttpTransport) {}
+  #http: HttpTransport;
+
+  constructor(http: HttpTransport) {
+    this.#http = http;
+  }
 
   upload(
     file: Blob | Uint8Array,
@@ -509,7 +551,7 @@ export class FilesResource {
         ? file
         : new Blob([Uint8Array.from(file)], { type: "application/octet-stream" });
     form.append("file", blob, filename);
-    return this.http.request({
+    return this.#http.request({
       method: "POST",
       path: "/api/v1/agents/files/",
       formData: form,
@@ -530,38 +572,29 @@ export class FlyMyAI {
   readonly models: ModelsResource;
   readonly predictions: PredictionsResource;
   readonly files: FilesResource;
-  private readonly http: HttpTransport;
+  #http: HttpTransport;
 
   constructor(options: FlyMyAIClientOptions) {
-    this.http = new HttpTransport(options);
-    this.baseUrl = this.http.baseUrl;
-    this.gatewayBaseUrl = this.http.gatewayBaseUrl;
-    this.executions = new ExecutionsResource(this.http);
-    this.deployments = new DeploymentsResource(this.http, this.executions);
-    this.compilations = new CompilationsResource(this.http, this.executions);
-    this.tools = new ToolsResource(this.http);
-    this.mcpResourceSets = new McpResourceSetsResource(this.http);
-    this.models = new ModelsResource(this.http);
+    this.#http = new HttpTransport(options);
+    this.baseUrl = this.#http.baseUrl;
+    this.gatewayBaseUrl = this.#http.gatewayBaseUrl;
+    this.executions = new ExecutionsResource(this.#http);
+    this.deployments = new DeploymentsResource(this.#http, this.executions);
+    this.compilations = new CompilationsResource(this.#http, this.executions);
+    this.tools = new ToolsResource(this.#http);
+    this.mcpResourceSets = new McpResourceSetsResource(this.#http);
+    this.models = new ModelsResource(this.#http);
     this.predictions = new PredictionsResource(options, this.gatewayBaseUrl);
     this.predictBaseUrl = this.predictions.baseUrl;
-    this.files = new FilesResource(this.http);
+    this.files = new FilesResource(this.#http);
   }
 
   me(params?: { authOnly?: boolean }, options?: RequestOptions): Promise<Record<string, unknown>> {
-    return this.http.request({
+    return this.#http.request({
       method: "GET",
       path: "/api/v1/agents/me/",
-      query: params?.authOnly !== undefined ? { auth_only: params.authOnly } : undefined,
+      query: params?.authOnly ? { auth_only: "1" } : undefined,
       options,
     });
-  }
-
-  /**
-   * Internal helper used by @flymyai/ai-sdk for pass-through gateway configuration.
-   */
-  getGatewayAuthHeaders(): Record<string, string> {
-    return {
-      "X-API-KEY": this.http.getApiKeyForGateway(),
-    };
   }
 }

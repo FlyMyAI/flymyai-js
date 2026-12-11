@@ -1,12 +1,16 @@
 /**
  * Error hierarchy for @flymyai/sdk with automatic credential redaction
- * and x-should-retry classification.
+ * and OpenAI/Anthropic-compatible x-should-retry classification.
  */
+
+export const MAX_RETRY_AFTER_MS = 120_000;
+const FINAL_CONFLICT_CODES = new Set<string>(["idempotency_key_reused", "tool_outcome_unknown"]);
 
 export interface FlyMyAIErrorOptions {
   status?: number | undefined;
   code?: string | undefined;
   requestId?: string | undefined;
+  idempotencyKey?: string | undefined;
   shouldRetry?: boolean | undefined;
   retryAfterMs?: number | undefined;
   details?: unknown;
@@ -30,10 +34,31 @@ export function redactSecrets(input: string, extraSecret?: string): string {
   return out;
 }
 
+function redactUnknown(value: unknown, extraSecret?: string, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === "string") {
+    return redactSecrets(value, extraSecret);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactUnknown(item, extraSecret, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactUnknown(v, extraSecret, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
 export class FlyMyAIError extends Error {
   readonly status: number | undefined;
   readonly code: string | undefined;
   readonly requestId: string | undefined;
+  readonly idempotencyKey: string | undefined;
   readonly shouldRetry: boolean | undefined;
   readonly retryAfterMs: number | undefined;
   readonly details: unknown;
@@ -44,6 +69,7 @@ export class FlyMyAIError extends Error {
     this.status = options.status;
     this.code = options.code;
     this.requestId = options.requestId;
+    this.idempotencyKey = options.idempotencyKey;
     this.shouldRetry = options.shouldRetry;
     this.retryAfterMs = options.retryAfterMs;
     this.details = options.details;
@@ -52,42 +78,62 @@ export class FlyMyAIError extends Error {
 
 export class FlyMyAIAuthError extends FlyMyAIError {
   constructor(message: string, options: FlyMyAIErrorOptions = {}) {
-    super(message, { ...options, shouldRetry: false });
+    super(message, { ...options, shouldRetry: options.shouldRetry ?? false });
     this.name = "FlyMyAIAuthError";
   }
 }
 
 export class FlyMyAIBalanceError extends FlyMyAIError {
   constructor(message: string, options: FlyMyAIErrorOptions = {}) {
-    super(message, { ...options, status: options.status ?? 402, shouldRetry: false });
+    super(message, {
+      ...options,
+      status: options.status ?? 402,
+      shouldRetry: options.shouldRetry ?? false,
+    });
     this.name = "FlyMyAIBalanceError";
   }
 }
 
 export class FlyMyAIConflictError extends FlyMyAIError {
   constructor(message: string, options: FlyMyAIErrorOptions = {}) {
-    super(message, { ...options, status: options.status ?? 409, shouldRetry: false });
+    super(message, {
+      ...options,
+      status: options.status ?? 409,
+      shouldRetry: options.shouldRetry ?? false,
+    });
     this.name = "FlyMyAIConflictError";
   }
 }
 
 export class FlyMyAIRateLimitError extends FlyMyAIError {
   constructor(message: string, options: FlyMyAIErrorOptions = {}) {
-    super(message, { ...options, status: options.status ?? 429, shouldRetry: options.shouldRetry ?? true });
+    super(message, {
+      ...options,
+      status: options.status ?? 429,
+      shouldRetry: options.shouldRetry ?? true,
+    });
     this.name = "FlyMyAIRateLimitError";
   }
 }
 
 export class FlyMyAIValidationError extends FlyMyAIError {
   constructor(message: string, options: FlyMyAIErrorOptions = {}) {
-    super(message, { ...options, status: options.status ?? 400, shouldRetry: false });
+    super(message, {
+      ...options,
+      status: options.status ?? 400,
+      shouldRetry: options.shouldRetry ?? false,
+    });
     this.name = "FlyMyAIValidationError";
   }
 }
 
 export class FlyMyAINotFoundError extends FlyMyAIError {
   constructor(message: string, options: FlyMyAIErrorOptions = {}) {
-    super(message, { ...options, status: options.status ?? 404, shouldRetry: false });
+    super(message, {
+      ...options,
+      status: options.status ?? 404,
+      shouldRetry: options.shouldRetry ?? false,
+    });
     this.name = "FlyMyAINotFoundError";
   }
 }
@@ -150,6 +196,17 @@ export function parseRetryAfterMs(headerValue: string | null): number | undefine
   return undefined;
 }
 
+export function parseRetryAfterHeaders(headers: Headers): number | undefined {
+  const rawMs = headers.get("retry-after-ms");
+  if (rawMs) {
+    const parsed = Number.parseFloat(rawMs.trim());
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.round(parsed);
+    }
+  }
+  return parseRetryAfterMs(headers.get("retry-after"));
+}
+
 export function parseShouldRetryHeader(headerValue: string | null): boolean | undefined {
   if (!headerValue) {
     return undefined;
@@ -190,33 +247,53 @@ function extractMessageFromBody(body: unknown, fallback: string): { message: str
   return { message: fallback };
 }
 
+function classifyShouldRetry(status: number, body: unknown, headers: Headers): boolean {
+  const headerDecision = parseShouldRetryHeader(headers.get("x-should-retry"));
+  if (headerDecision !== undefined) {
+    return headerDecision;
+  }
+  if (body && typeof body === "object") {
+    const rec = body as Record<string, unknown>;
+    if (rec["retry_safe"] === false) {
+      return false;
+    }
+    if (typeof rec["code"] === "string" && FINAL_CONFLICT_CODES.has(rec["code"])) {
+      return false;
+    }
+  }
+  return status === 408 || status === 409 || status === 429 || (status >= 500 && status <= 599);
+}
+
 export function createErrorFromResponse(
   status: number,
   body: unknown,
   headers: Headers,
   apiKey?: string,
+  extra?: { idempotencyKey?: string | undefined },
 ): FlyMyAIError {
   const { message, code } = extractMessageFromBody(body, `FlyMy.AI API request failed with HTTP ${status}`);
   const safeMessage = redactSecrets(message, apiKey);
+  const safeDetails = redactUnknown(body, apiKey);
   const requestId = headers.get("x-request-id") ?? headers.get("cf-ray") ?? undefined;
-  const shouldRetryHeader = parseShouldRetryHeader(headers.get("x-should-retry"));
-  const retryAfterMs = parseRetryAfterMs(headers.get("retry-after"));
+  const shouldRetry = classifyShouldRetry(status, body, headers);
+  const retryAfterMs = parseRetryAfterHeaders(headers);
 
-  const defaultRetry = status === 408 || status === 429 || (status >= 500 && status <= 599);
   const opts: FlyMyAIErrorOptions = {
     status,
     code,
     requestId,
-    shouldRetry: shouldRetryHeader ?? defaultRetry,
+    idempotencyKey: extra?.idempotencyKey,
+    shouldRetry,
     retryAfterMs,
-    details: body,
+    details: safeDetails,
   };
 
+  const gatewayError = headers.get("x-flymy-error")?.trim().toLowerCase();
+  if (status === 402 || (status === 403 && gatewayError === "insufficient_funds")) {
+    return new FlyMyAIBalanceError(safeMessage, opts);
+  }
   if (status === 401 || status === 403) {
     return new FlyMyAIAuthError(safeMessage, opts);
-  }
-  if (status === 402) {
-    return new FlyMyAIBalanceError(safeMessage, opts);
   }
   if (status === 400 || status === 422) {
     return new FlyMyAIValidationError(safeMessage, opts);

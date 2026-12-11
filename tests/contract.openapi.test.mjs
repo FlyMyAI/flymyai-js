@@ -1,16 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { FlyMyAI } from "../packages/sdk/dist/index.js";
-import { flymyaiInstantTools } from "../packages/ai-sdk/dist/index.js";
-import { OPENAPI, validateRequestAgainstOpenAPI } from "./_openapi-validator.mjs";
+import { findMissingSlots, flymyaiInstantTools } from "../packages/ai-sdk/dist/index.js";
+import {
+  OPENAPI,
+  validateRequestAgainstOpenAPI,
+  validateResponseAgainstOpenAPI,
+} from "./_openapi-validator.mjs";
 
-test("all @flymyai/sdk and @flymyai/ai-sdk requests conform to live OpenAPI 3.0.3 schema (227 paths)", async () => {
-  assert.ok(Object.keys(OPENAPI.paths).length >= 200, "Expected full live OpenAPI schema");
+test("all @flymyai/sdk and @flymyai/ai-sdk requests conform to committed OpenAPI 3.0.3 snapshot (227 paths)", async () => {
+  assert.ok(Object.keys(OPENAPI.paths).length >= 200, "Expected full OpenAPI snapshot");
 
   const verifiedEndpoints = [];
+  const seenUrls = [];
   const client = new FlyMyAI({
     apiKey: "fly-contract-test-key-123456",
     fetch: async (url, init) => {
+      seenUrls.push(String(url));
       const template = validateRequestAgainstOpenAPI({
         method: init.method ?? "GET",
         url: String(url),
@@ -28,8 +34,10 @@ test("all @flymyai/sdk and @flymyai/ai-sdk requests conform to live OpenAPI 3.0.
     },
   });
 
-  // Exercise every core SDK method against live OpenAPI contract.
+  // Exercise every core SDK method against OpenAPI snapshot contract.
   await client.me({ authOnly: true });
+  assert.ok(seenUrls[0].endsWith("/api/v1/agents/me/?auth_only=1"));
+
   await client.deployments.list({ cursor: "c1" });
   await client.deployments.get("dep_1");
   await client.deployments.create({ agent_task: "task-uuid", name: "Support Bot" });
@@ -74,10 +82,69 @@ test("all @flymyai/sdk and @flymyai/ai-sdk requests conform to live OpenAPI 3.0.
   await client.files.upload(new TextEncoder().encode("abc"), "test.txt");
 
   // Also verify @flymyai/ai-sdk instant tools conform to OpenAPI.
-  const instant = flymyaiInstantTools(client, ["keenable_search", "firecrawl_scrape", "elevenlabs_tts"]);
+  const instant = flymyaiInstantTools(client, [
+    "keenable_search",
+    "firecrawl_scrape",
+    "elevenlabs_tts",
+    "browser_use_run",
+  ]);
   await instant.keenable_search.execute({ query: "vercel eve" });
-  await instant.firecrawl_scrape.execute({ url: "https://linear.app/pricing" });
+  await instant.firecrawl_scrape.execute({ url: "https://linear.app/pricing", only_main_content: true });
   await instant.elevenlabs_tts.execute({ text: "Hello world" });
+  await instant.browser_use_run.execute({ task: "Check status page" });
 
-  assert.equal(verifiedEndpoints.length, 38);
+  assert.equal(verifiedEndpoints.length, 39);
+});
+
+test("response schemas in committed OpenAPI snapshot match SDK access & deployment expectations", () => {
+  const reqSchema = OPENAPI.components.schemas.AgentAccessRequirement;
+  assert.ok("connection_required" in reqSchema.properties);
+  assert.ok(reqSchema.required.includes("connection_required"));
+  assert.ok(!("requires_connection" in reqSchema.properties));
+
+  const oauthReq = {
+    public_id: "11111111-1111-4111-8111-111111111111",
+    agent_version: "22222222-2222-4222-8222-222222222222",
+    slot: "gmail",
+    toolkit_slug: "gmail",
+    adapter_provider: "composio",
+    connection_required: true,
+    hosted_setup_supported: true,
+    cardinality: "exactly_one",
+    exact_actions: {},
+    inferred_actions: {},
+    risk_class: "read",
+    policy: {},
+    created_at: "2026-12-11T00:00:00Z",
+    updated_at: "2026-12-11T00:00:00Z",
+  };
+  const platformReq = {
+    ...oauthReq,
+    public_id: "33333333-3333-4333-8333-333333333333",
+    slot: "search",
+    toolkit_slug: "keenable",
+    adapter_provider: "platform",
+    connection_required: false,
+    hosted_setup_supported: false,
+  };
+  validateResponseAgainstOpenAPI("AgentAccessRequirement", oauthReq);
+  validateResponseAgainstOpenAPI("AgentAccessRequirement", platformReq);
+
+  const missing = findMissingSlots({
+    deployment: { public_id: "dep_1" },
+    active_version: { public_id: "22222222-2222-4222-8222-222222222222" },
+    candidate_version: null,
+    requirements: [oauthReq, platformReq],
+    principals: [],
+    connections: [],
+    bindings: [],
+  });
+  assert.deepEqual(missing, [
+    {
+      slot: "gmail",
+      toolkitSlug: "gmail",
+      cardinality: "exactly_one",
+      hostedSetupSupported: true,
+    },
+  ]);
 });
