@@ -1,0 +1,38 @@
+{
+  "name": "@flymyai/ai-sdk",
+  "version": "0.1.0",
+  "description": "Vercel AI SDK, Next.js App Router, and eve adapters for FlyMy.AI Instant MCP tools, Embedded Multi-Tenant Deployments, and 0%-markup Model Gateway.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FlyMyAI/flymyai-js.git",
+    "directory": "packages/ai-sdk"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./next": {
+      "types": "./dist/next.d.ts",
+      "import": "./dist/next.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "dependencies": {
+    "@flymyai/sdk": "0.1.0"
+  },
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
