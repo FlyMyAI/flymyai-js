@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { asSchema, generateText, readUIMessageStream } from "ai";
-import { FlyMyAI } from "../packages/sdk/dist/index.js";
+import { FlyMyAI, FlyMyAIError } from "../packages/sdk/dist/index.js";
 import {
   BUILTIN_INSTANT_TOOL_KEYS,
   VERCEL_AI_SCHEMA_SYMBOL,
@@ -157,7 +157,7 @@ test("getFlyMyAIGatewayConfig builds exact URLs without duplicate headers and re
     endpointId: "flymyai/claude-haiku-5-5",
     protocol: "anthropic",
   });
-  assert.equal(anthropicCfg.baseURL, "https://api.flymy.ai/api/v1/flymyai/claude-haiku-5-5/anthropic");
+  assert.equal(anthropicCfg.baseURL, "https://api.flymy.ai/api/v1/flymyai/claude-haiku-5-5/anthropic/v1");
 
   const googleCfg = getFlyMyAIGatewayConfig({
     apiKey: "fly-gw-key-1234567890",
@@ -175,6 +175,232 @@ test("getFlyMyAIGatewayConfig builds exact URLs without duplicate headers and re
   assert.equal(parseFlyMyCostHeader(new Headers({ "x-flymy-cost-usd": "0.00214" })), 0.00214);
   assert.equal(parseFlyMyCostHeader({ "x-flymy-cost-usd": "0.0" }), 0);
   assert.equal(parseFlyMyCostHeader({}), null);
+});
+
+// The getFlyMyAIGatewayConfig tests below are pure string and URL checks: no provider SDK is imported
+// and nothing here reaches the network.
+const GATEWAY_TEST_KEY = "fly-gw-key-1234567890";
+
+test("getFlyMyAIGatewayConfig returns the exact baseURL and apiKey for each protocol", () => {
+  const cases = [
+    {
+      protocol: "openai",
+      endpointId: "flymyai/claude-haiku-5-5",
+      baseURL: "https://api.flymy.ai/api/v1/flymyai/claude-haiku-5-5/openai/v1",
+    },
+    {
+      protocol: "anthropic",
+      endpointId: "flymyai/claude-haiku-5-5",
+      baseURL: "https://api.flymy.ai/api/v1/flymyai/claude-haiku-5-5/anthropic/v1",
+    },
+    {
+      protocol: "google",
+      endpointId: "flymyai/gemini-4-hydrogen",
+      baseURL: "https://api.flymy.ai/api/v1/flymyai/gemini-4-hydrogen/google",
+    },
+  ];
+  for (const { protocol, endpointId, baseURL } of cases) {
+    const cfg = getFlyMyAIGatewayConfig({ apiKey: GATEWAY_TEST_KEY, endpointId, protocol });
+    assert.deepEqual(cfg, { baseURL, apiKey: GATEWAY_TEST_KEY }, protocol);
+  }
+
+  // The key is trimmed and nothing besides baseURL and apiKey is returned (no extra auth header).
+  const padded = getFlyMyAIGatewayConfig({
+    apiKey: `  ${GATEWAY_TEST_KEY}\n`,
+    endpointId: "flymyai/claude-haiku-5-5",
+    protocol: "anthropic",
+  });
+  assert.equal(padded.apiKey, GATEWAY_TEST_KEY);
+  assert.deepEqual(Object.keys(padded).sort(), ["apiKey", "baseURL"]);
+});
+
+test("getFlyMyAIGatewayConfig honours a custom gatewayBaseUrl and strips trailing slashes and whitespace", () => {
+  for (const gatewayBaseUrl of [
+    "https://gateway.example.test",
+    "https://gateway.example.test/",
+    "https://gateway.example.test///",
+    "  https://gateway.example.test/  ",
+  ]) {
+    const cfg = getFlyMyAIGatewayConfig({
+      apiKey: GATEWAY_TEST_KEY,
+      endpointId: "acme/model-1",
+      protocol: "anthropic",
+      gatewayBaseUrl,
+    });
+    assert.equal(
+      cfg.baseURL,
+      "https://gateway.example.test/api/v1/acme/model-1/anthropic/v1",
+      `gatewayBaseUrl ${JSON.stringify(gatewayBaseUrl)}`,
+    );
+  }
+
+  // A reverse-proxy path prefix is kept (only its trailing slash goes) for every protocol.
+  const suffixes = { openai: "openai/v1", anthropic: "anthropic/v1", google: "google" };
+  for (const [protocol, suffix] of Object.entries(suffixes)) {
+    const cfg = getFlyMyAIGatewayConfig({
+      apiKey: GATEWAY_TEST_KEY,
+      endpointId: "acme/model-1",
+      protocol,
+      gatewayBaseUrl: "https://proxy.example.test/flymy/",
+    });
+    assert.equal(cfg.baseURL, `https://proxy.example.test/flymy/api/v1/acme/model-1/${suffix}`, protocol);
+  }
+
+  // An undefined gatewayBaseUrl falls back to the default gateway.
+  const fallback = getFlyMyAIGatewayConfig({
+    apiKey: GATEWAY_TEST_KEY,
+    endpointId: "acme/model-1",
+    protocol: "openai",
+    gatewayBaseUrl: undefined,
+  });
+  assert.equal(fallback.baseURL, "https://api.flymy.ai/api/v1/acme/model-1/openai/v1");
+});
+
+test("getFlyMyAIGatewayConfig normalizes a valid endpointId and throws FlyMyAIError for invalid ones", () => {
+  const withEndpoint = (endpointId) => ({ apiKey: GATEWAY_TEST_KEY, endpointId, protocol: "openai" });
+
+  // Surrounding whitespace and leading or trailing slashes are tolerated.
+  for (const endpointId of [
+    "flymyai/claude-haiku-5-5",
+    " flymyai/claude-haiku-5-5 ",
+    "/flymyai/claude-haiku-5-5/",
+    "//flymyai/claude-haiku-5-5//",
+  ]) {
+    assert.equal(
+      getFlyMyAIGatewayConfig(withEndpoint(endpointId)).baseURL,
+      "https://api.flymy.ai/api/v1/flymyai/claude-haiku-5-5/openai/v1",
+      JSON.stringify(endpointId),
+    );
+  }
+  // Dots, dashes and underscores inside a segment are valid; only the "." and ".." segments are not.
+  assert.equal(
+    getFlyMyAIGatewayConfig(withEndpoint("acme_co/model.v2-beta")).baseURL,
+    "https://api.flymy.ai/api/v1/acme_co/model.v2-beta/openai/v1",
+  );
+
+  const invalid = [
+    "", // empty
+    "   ", // blank
+    "/", // slashes only
+    "flymyai", // no model segment
+    "flymyai/", // empty model segment
+    "/claude-haiku-5-5", // empty owner segment
+    "a/b/c", // too many segments
+    "../secret", // traversal in the owner
+    "flymyai/..", // traversal in the model
+    "./model",
+    "flymyai/.",
+    "flymyai/%2e%2e", // percent-encoded dots
+    "fly myai/model", // whitespace inside a segment
+    "flymyai/model?x=1", // query smuggling
+    "flymyai/model#frag", // fragment smuggling
+    "flymyai\\model", // backslash instead of slash
+    "flymyai/modél", // non-ASCII
+  ];
+  for (const endpointId of invalid) {
+    assert.throws(
+      () => getFlyMyAIGatewayConfig(withEndpoint(endpointId)),
+      (err) => {
+        assert.ok(err instanceof FlyMyAIError, `${JSON.stringify(endpointId)} must throw FlyMyAIError`);
+        assert.match(
+          err.message,
+          /^Invalid endpointId ".*"\. Expected "<owner>\/<model>", e\.g\. "flymyai\/claude-haiku-5-5"\.$/,
+        );
+        return true;
+      },
+      `endpointId ${JSON.stringify(endpointId)} must be rejected`,
+    );
+  }
+
+  // The message names the offending id once surrounding whitespace and slashes are cleaned off.
+  assert.throws(() => getFlyMyAIGatewayConfig(withEndpoint(" /../secret/ ")), {
+    name: "FlyMyAIError",
+    message: 'Invalid endpointId "../secret". Expected "<owner>/<model>", e.g. "flymyai/claude-haiku-5-5".',
+  });
+});
+
+test("getFlyMyAIGatewayConfig rejects a missing or blank apiKey", () => {
+  for (const apiKey of [undefined, "", "   ", "\n\t"]) {
+    assert.throws(
+      () =>
+        getFlyMyAIGatewayConfig({ apiKey, endpointId: "flymyai/claude-haiku-5-5", protocol: "openai" }),
+      { name: "FlyMyAIError", message: "Gateway config requires a non-empty apiKey." },
+      `apiKey ${JSON.stringify(apiKey) ?? "undefined"} must be rejected`,
+    );
+  }
+});
+
+// Paths the official provider SDKs append to the `baseURL` we hand them. Confirmed on 2026-12-13 by running
+// @ai-sdk/anthropic, @ai-sdk/openai and @ai-sdk/google (2.x, 3.x and 4.x lines) against a stub `fetch`:
+//   anthropic: POST `${baseURL}/messages` (SDK default baseURL: https://api.anthropic.com/v1)
+//   openai:    `openai.chat(...)` POST `${baseURL}/chat/completions`, default `openai(...)` POST `${baseURL}/responses`
+//              (SDK default baseURL: https://api.openai.com/v1)
+//   google:    POST `${baseURL}/models/<model>:generateContent` and `:streamGenerateContent?alt=sse`
+//              (SDK default baseURL: https://generativelanguage.googleapis.com/v1beta)
+const PROVIDER_SDK_REQUESTS = [
+  {
+    protocol: "anthropic",
+    endpointId: "flymyai/claude-haiku-5-5",
+    sdkPath: "/messages",
+    route: "/anthropic/v1/messages",
+  },
+  {
+    protocol: "openai",
+    endpointId: "flymyai/claude-haiku-5-5",
+    sdkPath: "/chat/completions",
+    route: "/openai/v1/chat/completions",
+  },
+  {
+    protocol: "openai",
+    endpointId: "flymyai/claude-haiku-5-5",
+    sdkPath: "/responses",
+    route: "/openai/v1/responses",
+  },
+  {
+    protocol: "google",
+    endpointId: "flymyai/gemini-4-hydrogen",
+    sdkPath: "/models/x:generateContent",
+    route: "/google/models/x:generateContent",
+  },
+  {
+    protocol: "google",
+    endpointId: "flymyai/gemini-4-hydrogen",
+    sdkPath: "/models/x:streamGenerateContent?alt=sse",
+    route: "/google/models/x:streamGenerateContent",
+  },
+];
+
+test("getFlyMyAIGatewayConfig baseURL plus the path each provider SDK appends lands on the gateway route", () => {
+  for (const { protocol, endpointId, sdkPath, route } of PROVIDER_SDK_REQUESTS) {
+    for (const gatewayBaseUrl of [undefined, "https://gateway.example.test/"]) {
+      const label = `${protocol} ${sdkPath} via ${gatewayBaseUrl ?? "the default gateway"}`;
+      const { baseURL } = getFlyMyAIGatewayConfig({
+        apiKey: GATEWAY_TEST_KEY,
+        endpointId,
+        protocol,
+        gatewayBaseUrl,
+      });
+      const url = new URL(`${baseURL}${sdkPath}`);
+      assert.equal(
+        url.origin,
+        gatewayBaseUrl === undefined ? "https://api.flymy.ai" : "https://gateway.example.test",
+        label,
+      );
+      assert.ok(url.pathname.endsWith(route), `${label}: ${url.pathname} must end with ${route}`);
+      assert.equal(url.pathname, `/api/v1/${endpointId}${route}`, label);
+      assert.ok(!url.pathname.includes("//"), `${label}: path must have no empty segments`);
+    }
+  }
+
+  // Regression: the anthropic baseURL used to end in "/anthropic", so the SDK's "/messages" requested the
+  // non-existent ".../anthropic/messages" (404) instead of ".../anthropic/v1/messages".
+  const { baseURL } = getFlyMyAIGatewayConfig({
+    apiKey: GATEWAY_TEST_KEY,
+    endpointId: "flymyai/claude-haiku-5-5",
+    protocol: "anthropic",
+  });
+  assert.ok(baseURL.endsWith("/anthropic/v1"));
+  assert.ok(!`${baseURL}/messages`.endsWith("/anthropic/messages"));
 });
 
 test("findMissingSlots reads connection_required and filters to active_version only", () => {

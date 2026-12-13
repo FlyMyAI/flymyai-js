@@ -3,7 +3,7 @@
 > **Looking for Serverless Agents, Instant MCP tools, or Vercel AI SDK / Next.js adapters?**
 > This repository also contains the modular workspace packages:
 > - [`@flymyai/sdk`](./packages/sdk/README.md) - Zero-dependency TypeScript SDK for Agents, Deployments, Compilations, Instant MCP tools, and Model Predictions.
-> - [`@flymyai/ai-sdk`](./packages/ai-sdk/README.md) - Vercel AI SDK (v4/v5/v6), Next.js App Router (`@flymyai/ai-sdk/next`), and 0%-markup Model Gateway adapters.
+> - [`@flymyai/ai-sdk`](./packages/ai-sdk/README.md) - Vercel AI SDK (v4/v5/v6), Next.js App Router (`@flymyai/ai-sdk/next`), and Model Gateway pass-through helpers.
 >
 > The root package documented below is **`flymyai-js-client`** (`0.3.0`), preserved unchanged for existing consumers.
 

@@ -3,7 +3,7 @@
 Zero-dependency TypeScript SDK for FlyMy.AI (Node.js >= 20):
 
 - **Serverless Agents & Embedded Multi-Tenant Deployments** (`deployments`, `compilations`, `executions`, `mcpResourceSets`, `files`)
-- **Zero-Key Instant MCP Tools** (`tools.call` for Keenable, Firecrawl, Tavily, DataForSEO, ElevenLabs, Whisper, and 1,000+ connectors)
+- **Zero-Key Instant MCP Tools** (`tools.call` for Keenable, Firecrawl, Tavily, DataForSEO, ElevenLabs, and Whisper)
 - **Model Inference & Predictions** (`predictions.predict`, `predictions.stream`, `predictions.predictAsync`, `predictions.openApiSchema`)
 
 ## Installation

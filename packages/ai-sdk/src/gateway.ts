@@ -18,7 +18,15 @@ const ENDPOINT_ID_PATTERN = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/;
 
 /**
  * Returns drop-in `baseURL` and `apiKey` for official `@ai-sdk/openai`, `@ai-sdk/anthropic`,
- * `@ai-sdk/google`, or provider SDK clients routed through FlyMy.AI at 0% markup.
+ * `@ai-sdk/google`, or provider SDK clients routed through the FlyMy.AI Model Gateway (pass-through).
+ *
+ * The `baseURL` ends where the provider SDK appends its own path, so the final request lands on the
+ * gateway route for that protocol:
+ * - `openai`: `<baseURL>/chat/completions` resolves to `.../openai/v1/chat/completions`
+ * - `anthropic`: `<baseURL>/messages` resolves to `.../anthropic/v1/messages` (the Anthropic SDK's own
+ *   default root is a `/v1` URL too: `https://api.anthropic.com/v1`)
+ * - `google`: `<baseURL>/models/<model>:generateContent` resolves to
+ *   `.../google/models/<model>:generateContent`
  *
  * The FlyMy.AI LLM gateway accepts each provider SDK's native auth header (`Authorization: Bearer`,
  * `x-api-key`, `x-goog-api-key`), so no duplicate custom header is added.
@@ -46,7 +54,7 @@ export function getFlyMyAIGatewayConfig(input: GatewayConfigInput): FlyMyAIGatew
     input.protocol === "openai"
       ? "openai/v1"
       : input.protocol === "anthropic"
-        ? "anthropic"
+        ? "anthropic/v1"
         : "google";
 
   const key = input.apiKey.trim();
