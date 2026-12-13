@@ -763,3 +763,223 @@ test("createFlyMyAIConnectHandler validates CSRF, verified session auth, and slo
   const body = await r201.json();
   assert.equal(body.redirect_url, "https://app.flymy.ai/connect/abc");
 });
+
+test("createFlyMyAINextHandler fails closed on misconfigured allowedOrigins (N1)", async () => {
+  let upstreamCalls = 0;
+  const client = new FlyMyAI({
+    apiKey: "fly-n1-key-1234567890",
+    fetch: async () => {
+      upstreamCalls += 1;
+      return jsonResponse({ id: "exec_should_not_run", status: "completed", is_settled: true });
+    },
+  });
+
+  const misconfiguredCases = [
+    [],
+    [undefined],
+    [""],
+    ["app.example.com"],
+    ["localhost:3000"],
+    ["https://good.local", "not-a-valid-origin"],
+    ["javascript:alert(1)"],
+  ];
+
+  for (const allowedOrigins of misconfiguredCases) {
+    const handler = createFlyMyAINextHandler({
+      client,
+      deploymentId: "dep_n1",
+      getExternalUserId: resolveVerifiedSession,
+      allowCrossSite: true,
+      allowedOrigins,
+    });
+    const res = await handler(
+      new Request("https://app.local/api/agent", {
+        method: "POST",
+        headers: {
+          cookie: "__Host-session=sess_tok_cust_7",
+          "content-type": "application/json",
+          "sec-fetch-site": "same-site",
+          origin: "https://evil.example.com",
+        },
+        body: JSON.stringify({ prompt: "hi" }),
+      }),
+    );
+    assert.equal(res.status, 403, `Expected 403 for allowedOrigins=${JSON.stringify(allowedOrigins)}`);
+    const payload = await res.json();
+    assert.match(payload.error, /misconfigured/i);
+  }
+  assert.equal(upstreamCalls, 0);
+});
+
+test("createFlyMyAINextHandler auto-streams default useChat payloads and respects opt-out (N2)", async () => {
+  const client = new FlyMyAI({
+    apiKey: "fly-n2-key-1234567890",
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("/access/")) {
+        return jsonResponse({
+          deployment_id: "dep_n2",
+          active_version: { public_id: "ver_1", version: 1 },
+          requirements: [],
+          bindings: [],
+        });
+      }
+      if (u.includes("/run/")) {
+        return jsonResponse({ id: "exec_chat_1", status: "pending" });
+      }
+      if (u.includes("/status/")) {
+        return jsonResponse({ status: "completed", is_settled: true, poll_complete: true });
+      }
+      if (u.endsWith("/executions/exec_chat_1/")) {
+        return jsonResponse({
+          id: "exec_chat_1",
+          status: "completed",
+          agent_result: { response: "Streamed answer for default useChat." },
+        });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+
+  const handler = createFlyMyAINextHandler({
+    client,
+    deploymentId: "dep_n2",
+    getExternalUserId: resolveVerifiedSession,
+    waitOptions: { pollIntervalMs: 50 },
+  });
+
+  // Default AI SDK v5/v6 useChat transport sends Content-Type: application/json with NO stream:true or Accept: text/event-stream.
+  const defaultChatRes = await handler(
+    new Request("https://app.local/api/agent", {
+      method: "POST",
+      headers: {
+        cookie: "__Host-session=sess_tok_cust_7",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        id: "chat_1",
+        messages: [
+          { id: "m1", role: "user", parts: [{ type: "text", text: "Hello from useChat" }] },
+        ],
+        trigger: "submit-message",
+      }),
+    }),
+  );
+  assert.equal(defaultChatRes.status, 200);
+  assert.equal(defaultChatRes.headers.get("x-vercel-ai-ui-message-stream"), "v1");
+  assert.match(defaultChatRes.headers.get("content-type") ?? "", /text\/event-stream/);
+  const sseText = await defaultChatRes.text();
+  assert.ok(sseText.includes("Streamed answer for default useChat."));
+  assert.ok(sseText.includes('"type":"finish"'));
+
+  // Explicit Accept: application/json or stream: false forces JSON response.
+  const jsonOptOutRes = await handler(
+    new Request("https://app.local/api/agent", {
+      method: "POST",
+      headers: {
+        cookie: "__Host-session=sess_tok_cust_7",
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify({
+        messages: [{ role: "user", content: "Hello" }],
+      }),
+    }),
+  );
+  assert.equal(jsonOptOutRes.status, 200);
+  assert.match(jsonOptOutRes.headers.get("content-type") ?? "", /application\/json/);
+  const jsonPayload = await jsonOptOutRes.json();
+  assert.equal(jsonPayload.text, "Streamed answer for default useChat.");
+});
+
+test("flymyaiInstantTools scopes connectionIds per toolkit/preset and rejects multi-toolkit connectionId (N4)", async () => {
+  const sent = [];
+  const client = new FlyMyAI({
+    apiKey: "fly-n4-key-1234567890",
+    fetch: async (_url, init) => {
+      sent.push(JSON.parse(String(init.body)));
+      return jsonResponse({ tool: "ok", action: "ok", output: { ok: true } });
+    },
+  });
+
+  // Single connectionId across multiple toolkits throws immediately to prevent backend 400.
+  assert.throws(
+    () =>
+      flymyaiInstantTools(client, ["keenable_search", "firecrawl_scrape"], {
+        connectionId: "user-mcp-uuid-firecrawl",
+      }),
+    TypeError,
+  );
+
+  // Scoped connectionIds sends connection_id only to the matching toolkit/preset.
+  const tools = flymyaiInstantTools(
+    client,
+    ["keenable_search", "firecrawl_scrape", "firecrawl_search"],
+    {
+      connectionIds: {
+        firecrawl: "fc-toolkit-uuid",
+        firecrawl_search: "fc-search-override-uuid",
+      },
+    },
+  );
+  await tools.keenable_search.execute({ query: "ai" });
+  await tools.firecrawl_scrape.execute({ url: "https://example.com" });
+  await tools.firecrawl_search.execute({ query: "ai" });
+
+  assert.equal("connection_id" in sent[0], false);
+  assert.equal(sent[1].connection_id, "fc-toolkit-uuid");
+  assert.equal(sent[2].connection_id, "fc-search-override-uuid");
+});
+
+test("createFlyMyAINextHandler fails fast with 409 when run awaits owner approval (N6)", async () => {
+  let statusPolls = 0;
+  const client = new FlyMyAI({
+    apiKey: "fly-n6-next-key-1234567890",
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("/access/")) {
+        return jsonResponse({
+          deployment_id: "dep_n6",
+          active_version: { public_id: "ver_1", version: 1 },
+          requirements: [],
+          bindings: [],
+        });
+      }
+      if (u.includes("/run/")) {
+        return jsonResponse({ id: "exec_appr_next", status: "running" });
+      }
+      if (u.includes("/status/")) {
+        statusPolls += 1;
+        return jsonResponse({
+          status: "running",
+          is_settled: false,
+          poll_complete: true,
+          control: { status: "awaiting_approval" },
+        });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+
+  const handler = createFlyMyAINextHandler({
+    client,
+    deploymentId: "dep_n6",
+    getExternalUserId: resolveVerifiedSession,
+  });
+
+  const res = await handler(
+    new Request("https://app.local/api/agent", {
+      method: "POST",
+      headers: {
+        cookie: "__Host-session=sess_tok_cust_7",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ prompt: "send wire transfer" }),
+    }),
+  );
+  assert.equal(res.status, 409);
+  assert.equal(statusPolls, 1);
+  const body = await res.json();
+  assert.equal(body.code, "awaiting_approval");
+  assert.equal(body.execution_id, "exec_appr_next");
+});

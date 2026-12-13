@@ -35,7 +35,7 @@ export type VercelAICompatibleSchema<TInput = Record<string, unknown>> =
 
 export function toVercelAISchema<TInput = Record<string, unknown>>(
   jsonSchema: JsonSchemaObject,
-): VercelAISchema<TInput> {
+): VercelAICompatibleSchema<TInput> {
   return {
     [VERCEL_AI_SCHEMA_SYMBOL]: true,
     [VERCEL_AI_VALIDATOR_SYMBOL]: true,
@@ -105,7 +105,18 @@ export type BuiltinInstantToolKey =
   | "whisper_transcribe";
 
 export interface InstantToolsOptions {
-  /** Optional saved connection ID passed through to `tools.call`. */
+  /**
+   * Optional per-toolkit or per-preset owner `UserMcpTool` UUIDs passed as `connection_id`
+   * to `tools.call` (NOT embedded customer connection IDs). Keys may be either a preset key
+   * (e.g. `"firecrawl_scrape"`) or a toolkit slug (e.g. `"firecrawl"`). Preset keys take
+   * precedence over toolkit slugs.
+   */
+  connectionIds?: Partial<Record<string, string>> | undefined;
+  /**
+   * Shorthand owner `UserMcpTool` UUID when all requested presets belong to a single toolkit.
+   * Throws a `TypeError` if passed with presets from multiple distinct toolkits; use
+   * `connectionIds` instead so a connection ID is never sent to a mismatched toolkit.
+   */
   connectionId?: string | undefined;
   /** Optional addressable execution ID passed through to `tools.call`. */
   executionId?: string | undefined;
@@ -147,7 +158,11 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
         url: { type: "string", description: "Absolute http/https URL to read." },
         max_chars: { type: "integer", minimum: 1, description: "Optional max characters to return." },
         live: { type: "boolean", description: "Fetch live from the origin instead of indexed copy." },
-        prompt: { type: "string", description: "Optional extraction prompt." },
+        prompt: {
+          type: "string",
+          maxLength: 2000,
+          description: "Optional extraction prompt (max 2000 chars).",
+        },
       },
       required: ["url"],
       additionalProperties: false,
@@ -306,10 +321,23 @@ export function flymyaiInstantTools<K extends BuiltinInstantToolKey>(
   keys: readonly K[],
   toolOptions?: InstantToolsOptions,
 ): Record<K, FlyMyAIInstantToolDefinition> {
+  if (toolOptions?.connectionId !== undefined) {
+    const toolkits = new Set(keys.map((k) => PRESETS[k].toolkit));
+    if (toolkits.size > 1) {
+      throw new TypeError(
+        `InstantToolsOptions.connectionId cannot be shared across multiple toolkits (${Array.from(toolkits).join(", ")}). ` +
+          "Pass `connectionIds: { [toolkitOrPreset]: userMcpToolUuid }` instead.",
+      );
+    }
+  }
   const out = {} as Record<K, FlyMyAIInstantToolDefinition>;
   for (const key of keys) {
     const preset = PRESETS[key];
-    const schema = toVercelAISchema(preset.schema) as VercelAICompatibleSchema;
+    const schema = toVercelAISchema(preset.schema);
+    const resolvedConnectionId =
+      toolOptions?.connectionIds?.[key] ??
+      toolOptions?.connectionIds?.[preset.toolkit] ??
+      toolOptions?.connectionId;
     out[key] = {
       name: key,
       toolkit: preset.toolkit,
@@ -325,8 +353,8 @@ export function flymyaiInstantTools<K extends BuiltinInstantToolKey>(
             tool: preset.toolkit,
             action: preset.action,
             arguments: mapped,
-            ...(toolOptions?.connectionId !== undefined
-              ? { connection_id: toolOptions.connectionId }
+            ...(resolvedConnectionId !== undefined
+              ? { connection_id: resolvedConnectionId }
               : {}),
             ...(toolOptions?.executionId !== undefined
               ? { execution_id: toolOptions.executionId }

@@ -1,6 +1,6 @@
 # `@flymyai/ai-sdk`
 
-Vercel AI SDK (v4, v5, v6), Next.js App Router, and `eve` adapters for FlyMy.AI.
+Vercel AI SDK adapters (`flymyaiInstantTools` for v4, v5, and v6; `createFlyMyAINextHandler` for Next.js App Router + AI SDK v5/v6 `useChat`), and `eve` helpers for FlyMy.AI.
 Depends only on `@flymyai/sdk` (as a peer dependency), with zero third-party runtime dependencies.
 
 ## Installation
@@ -77,19 +77,31 @@ export const POST = createFlyMyAINextHandler({
           : "");
     return { prompt };
   },
-  // Optional: enforce same-origin allowlist (normalized via new URL(o).origin; trailing slashes/empty ignored)
+  // Optional: enforce Origin allowlist (fail-closed if configured with invalid/empty entries)
   allowedOrigins: [process.env.NEXT_PUBLIC_APP_URL],
   // includePrices defaults to false so your cost basis is not exposed to end users
   includePrices: false,
 });
 ```
 
+Client usage with Vercel AI SDK v5/v6 `useChat` (the handler detects `useChat` payloads carrying `messages`/`trigger` and streams UI Message Stream v1 automatically without requiring custom transport headers; pass `stream: false` or `Accept: application/json` to force JSON):
+
+```tsx
+"use client";
+import { useChat } from "@ai-sdk/react";
+import { DefaultChatTransport } from "ai";
+
+const { messages, sendMessage } = useChat({
+  transport: new DefaultChatTransport({ api: "/api/agent" }),
+});
+```
+
 Built-in protections on `createFlyMyAINextHandler` and `createFlyMyAIConnectHandler`:
-- **Fail-closed auth**: returns HTTP `401` when `getExternalUserId` returns `null` or blank.
-- **CSRF defense**: requires `Content-Type: application/json` (`415` otherwise), rejects `Sec-Fetch-Site: cross-site` (`403`), and supports an `allowedOrigins` allowlist.
+- **Fail-closed auth & Origin allowlist**: returns HTTP `401` when `getExternalUserId` returns `null` or blank, and fails closed with HTTP `403` if `allowedOrigins` is configured with no valid `http://`/`https://` origins or with an unparsable entry.
+- **CSRF defense**: requires `Content-Type: application/json` (`415` otherwise), rejects `Sec-Fetch-Site: cross-site` (`403`), and validates `Origin` against normalized `allowedOrigins`.
 - **Tenant isolation**: namespaces visitor `Idempotency-Key` values under `externalUserId` via SHA-256, ignores visitor-supplied `resource_set_id` (use server-side `getResourceSet` instead), and sanitizes upstream errors by default (`exposeErrorDetails: false`).
-- **Auto OAuth connect check**: inspects `connection_required` on active-version slots only and returns hosted connect-session URLs (as JSON or as a Vercel AI SDK UI Stream v1 `data-flymy-connect-required` frame when streaming is requested).
-- **UI Message Stream v1**: note that the current backend run API completes via polling before the UI stream emits chunks.
+- **Auto OAuth connect check**: inspects `connection_required` on active-version slots only (with fallback from staged-release run `400` errors) and returns hosted connect-session URLs (as JSON or as a Vercel AI SDK UI Stream v1 `data-flymy-connect-required` frame when streaming).
+- **UI Message Stream v1 (AI SDK v5/v6)**: streams automatically for `useChat` requests, `stream: true`, or `Accept: text/event-stream`. Note that the current backend run API completes via polling before the UI stream emits chunks.
 
 ## 3. 0%-Markup Model Gateway Pass-Through
 

@@ -11,6 +11,7 @@ export {
 export { DEFAULT_PREDICT_BASE_URL, PredictionsResource } from "./predictions.js";
 export { parseJsonSseStream } from "./sse.js";
 export {
+  FlyMyAIApprovalRequiredError,
   FlyMyAIAuthError,
   FlyMyAIBalanceError,
   FlyMyAIConflictError,
@@ -34,8 +35,10 @@ export {
   DEFAULT_BASE_URL,
   DEFAULT_GATEWAY_BASE_URL,
   HttpTransport,
+  MAX_TIMEOUT_MS,
   SDK_VERSION,
   generateIdempotencyKey,
+  validateTimeoutMs,
 } from "./http.js";
 export type { HttpRequestSpec } from "./http.js";
 export type {

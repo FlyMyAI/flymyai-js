@@ -3,6 +3,7 @@ import test from "node:test";
 import { inspect } from "node:util";
 import {
   FlyMyAI,
+  FlyMyAIApprovalRequiredError,
   FlyMyAIAuthError,
   FlyMyAIBalanceError,
   FlyMyAIConflictError,
@@ -376,4 +377,79 @@ test("files.upload sends multipart FormData and handles 204 DELETE", async () =>
   const deleted = await client.mcpResourceSets.remove("rs_1");
   assert.equal(sawDelete, true);
   assert.equal(deleted, undefined);
+});
+
+test("executions.wait fails fast on awaiting_approval and runAndWait timeout is non-retryable with executionId and idempotencyKey (N6)", async () => {
+  // 1) awaiting_approval fails fast with FlyMyAIApprovalRequiredError (shouldRetry: false)
+  let approvalPolls = 0;
+  const approvalClient = new FlyMyAI({
+    apiKey: "fly-n6-key-1234567890",
+    fetch: async (url) => {
+      if (String(url).includes("/status/")) {
+        approvalPolls += 1;
+        return jsonResponse({
+          status: "running",
+          is_settled: false,
+          poll_complete: true,
+          control: { status: "awaiting_approval", owner_review_path: "/approvals/1" },
+        });
+      }
+      return jsonResponse({ id: "exec_appr_1", status: "running" });
+    },
+  });
+  await assert.rejects(
+    () =>
+      approvalClient.executions.wait("exec_appr_1", {
+        pollIntervalMs: 50,
+        idempotencyKey: "key-appr-1",
+      }),
+    (err) => {
+      assert.ok(err instanceof FlyMyAIApprovalRequiredError);
+      assert.equal(err.shouldRetry, false);
+      assert.equal(err.code, "awaiting_approval");
+      assert.equal(err.executionId, "exec_appr_1");
+      assert.equal(err.idempotencyKey, "key-appr-1");
+      return true;
+    },
+  );
+  assert.equal(approvalPolls, 1);
+
+  // 2) runAndWait timeout sets shouldRetry: false and attaches both executionId and the run's Idempotency-Key.
+  let submittedKey = "";
+  const timeoutClient = new FlyMyAI({
+    apiKey: "fly-n6-timeout-key-123456",
+    fetch: async (url, init) => {
+      const u = String(url);
+      if (u.includes("/run/")) {
+        submittedKey = new Headers(init.headers).get("Idempotency-Key") ?? "";
+        return jsonResponse({ id: "exec_slow_9", status: "running" });
+      }
+      if (u.includes("/status/")) {
+        return jsonResponse({ status: "running", is_settled: false, poll_complete: false });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+  await assert.rejects(
+    () =>
+      timeoutClient.deployments.runAndWait(
+        "dep_slow",
+        { external_user_id: "u1" },
+        { pollIntervalMs: 50, waitTimeoutMs: 120 },
+      ),
+    (err) => {
+      assert.ok(err instanceof FlyMyAITimeoutError);
+      assert.equal(err.shouldRetry, false);
+      assert.ok(submittedKey.startsWith("fmts-"));
+      assert.equal(err.idempotencyKey, submittedKey);
+      assert.equal(err.details.executionId, "exec_slow_9");
+      return true;
+    },
+  );
+
+  // 3) Invalid waitTimeoutMs rejected immediately.
+  await assert.rejects(
+    () => approvalClient.executions.wait("exec_appr_1", { waitTimeoutMs: Infinity }),
+    FlyMyAIError,
+  );
 });

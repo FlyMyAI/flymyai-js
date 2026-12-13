@@ -1,5 +1,9 @@
-import { FlyMyAIError, FlyMyAITimeoutError } from "./errors.js";
-import { HttpTransport } from "./http.js";
+import {
+  FlyMyAIApprovalRequiredError,
+  FlyMyAIError,
+  FlyMyAITimeoutError,
+} from "./errors.js";
+import { HttpTransport, generateIdempotencyKey, validateTimeoutMs } from "./http.js";
 import { PredictionsResource } from "./predictions.js";
 import type {
   AgentDeployment,
@@ -192,8 +196,9 @@ export class DeploymentsResource {
     input: DeploymentRunInput,
     options?: RequestOptions & WaitOptions,
   ): Promise<AgentExecutionDetail> {
-    const started = await this.run(publicId, input, options);
-    return this.#executions.wait(started.id, options);
+    const idempotencyKey = options?.idempotencyKey ?? generateIdempotencyKey("fmts");
+    const started = await this.run(publicId, input, { ...options, idempotencyKey });
+    return this.#executions.wait(started.id, { ...options, idempotencyKey });
   }
 }
 
@@ -314,7 +319,7 @@ export class ExecutionsResource {
   async wait(publicId: string, options: WaitOptions = {}): Promise<AgentExecutionDetail> {
     const initialInterval = Math.max(50, options.pollIntervalMs ?? 500);
     const maxInterval = Math.max(initialInterval, options.maxPollIntervalMs ?? 3000);
-    const waitTimeoutMs = Math.max(100, options.waitTimeoutMs ?? 300_000);
+    const waitTimeoutMs = validateTimeoutMs(options.waitTimeoutMs, 300_000, "waitTimeoutMs");
     const deadline = Date.now() + waitTimeoutMs;
     const reqOpts = buildPollRequestOptions(options);
 
@@ -323,16 +328,36 @@ export class ExecutionsResource {
       const current = await this.status(publicId, { view: "bounded_v1" }, reqOpts);
       options.onStatus?.(current);
 
-      const isDone =
-        current.is_settled === true ||
-        TERMINAL_EXECUTION_STATUSES.has(current.status) ||
-        (options.stopOnApprovalWait === true && current.poll_complete === true);
-      if (isDone) {
+      const isSettled =
+        current.is_settled === true || TERMINAL_EXECUTION_STATUSES.has(current.status);
+      if (isSettled) {
         return this.get(publicId, reqOpts);
+      }
+      if (options.stopOnApprovalWait === true && current.poll_complete === true) {
+        return this.get(publicId, reqOpts);
+      }
+      if (current.control?.status === "awaiting_approval" && options.waitForApproval !== true) {
+        throw new FlyMyAIApprovalRequiredError(publicId, {
+          idempotencyKey: options.idempotencyKey,
+          details: {
+            executionId: publicId,
+            status: current.status,
+            control: current.control,
+          },
+        });
       }
       if (Date.now() >= deadline) {
         throw new FlyMyAITimeoutError(
           `Execution ${publicId} did not reach a settled status within ${waitTimeoutMs} ms (last status: ${current.status})`,
+          {
+            shouldRetry: false,
+            idempotencyKey: options.idempotencyKey,
+            details: {
+              executionId: publicId,
+              status: current.status,
+              controlStatus: current.control?.status,
+            },
+          },
         );
       }
       const remaining = deadline - Date.now();

@@ -2,6 +2,13 @@ import { FlyMyAIError, FlyMyAISSEParseError, redactSecrets } from "./errors.js";
 
 const MAX_PARSE_ERROR_PREVIEW_CHARS = 200;
 
+export interface SseIdleHooks {
+  /** Called immediately before yielding an event to the consumer so slow consumers are not treated as server idle. */
+  pause?: (() => void) | undefined;
+  /** Called immediately after the consumer resumes iteration to re-arm the server idle timer. */
+  resume?: (() => void) | undefined;
+}
+
 /**
  * Zero-dependency linear-time WHATWG Server-Sent Events parser for UTF-8 JSON data streams.
  * - Preserves multi-byte UTF-8 sequences split across chunks
@@ -13,6 +20,7 @@ export async function* parseJsonSseStream(
   response: Response,
   signal?: AbortSignal,
   onChunk?: () => void,
+  idleHooks?: SseIdleHooks,
 ): AsyncGenerator<unknown> {
   const reader = response.body?.getReader();
   if (!reader) {
@@ -93,7 +101,10 @@ export async function* parseJsonSseStream(
 
         if (line.length === 0) {
           if (dataLines.length > 0) {
-            yield parseDispatchedEvent();
+            const dispatched = parseDispatchedEvent();
+            idleHooks?.pause?.();
+            yield dispatched;
+            idleHooks?.resume?.();
           }
           continue;
         }

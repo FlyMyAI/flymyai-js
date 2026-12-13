@@ -371,9 +371,22 @@ export interface WaitOptions {
   /**
    * When true, returns as soon as the backend signals `poll_complete: true` (including
    * when the run is paused awaiting owner approval while status stays `running`).
-   * Defaults to `false` (waits until `is_settled === true` or a terminal status).
+   * Defaults to `false`.
    */
   stopOnApprovalWait?: boolean | undefined;
+  /**
+   * When true, keeps polling past `control.status === "awaiting_approval"` until the run
+   * settles or `waitTimeoutMs` elapses. When false (default, unless `stopOnApprovalWait`
+   * is true), `wait()` fails fast with `FlyMyAIApprovalRequiredError` instead of holding
+   * a request open for the full wait window.
+   */
+  waitForApproval?: boolean | undefined;
+  /**
+   * Optional idempotency key associated with the run; surfaced on `FlyMyAITimeoutError`
+   * and `FlyMyAIApprovalRequiredError` so callers can safely inspect or resume without
+   * accidentally submitting a duplicate run.
+   */
+  idempotencyKey?: string | undefined;
   signal?: AbortSignal | undefined;
   onStatus?: ((status: AgentExecutionStatus) => void) | undefined;
 }

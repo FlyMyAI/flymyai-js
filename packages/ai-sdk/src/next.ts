@@ -1,5 +1,6 @@
 import {
   FlyMyAI,
+  FlyMyAIApprovalRequiredError,
   FlyMyAIError,
   type AgentAccessRequirement,
   type AgentExecutionDetail,
@@ -64,16 +65,25 @@ function extractMissingSlotFromRunError(err: FlyMyAIError): string | null {
     return null;
   }
   const pattern = /Access slot ['"]([^'"]+)['"] requires (?:exactly|at least) one connection/i;
+  if (err.details && typeof err.details === "object" && !Array.isArray(err.details)) {
+    const connections = (err.details as Record<string, unknown>)["connections"];
+    const entries = Array.isArray(connections)
+      ? connections
+      : typeof connections === "string"
+        ? [connections]
+        : [];
+    for (const entry of entries) {
+      if (typeof entry === "string") {
+        const match = entry.match(pattern);
+        if (match?.[1]) {
+          return match[1];
+        }
+      }
+    }
+  }
   const direct = err.message.match(pattern);
   if (direct?.[1]) {
     return direct[1];
-  }
-  if (err.details && typeof err.details === "object") {
-    const raw = JSON.stringify(err.details);
-    const nested = raw.match(pattern);
-    if (nested?.[1]) {
-      return nested[1];
-    }
   }
   return null;
 }
@@ -269,32 +279,51 @@ function normalizeOrigin(raw: string | null | undefined): string | null {
   }
   try {
     const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
     return parsed.origin === "null" ? null : parsed.origin;
   } catch {
     return null;
   }
 }
 
+interface NormalizedAllowedOrigins {
+  readonly configured: boolean;
+  readonly origins: Set<string>;
+  readonly invalid: string[];
+}
+
 function normalizeAllowedOrigins(
   allowedOrigins?: readonly (string | undefined | null)[],
-): Set<string> | null {
-  if (!allowedOrigins) {
-    return null;
+): NormalizedAllowedOrigins {
+  if (allowedOrigins === undefined) {
+    return { configured: false, origins: new Set<string>(), invalid: [] };
   }
-  const set = new Set<string>();
+  const origins = new Set<string>();
+  const invalid: string[] = [];
   for (const item of allowedOrigins) {
-    const origin = normalizeOrigin(item);
+    if (item === undefined || item === null) {
+      continue;
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const origin = normalizeOrigin(trimmed);
     if (origin) {
-      set.add(origin);
+      origins.add(origin);
+    } else {
+      invalid.push(trimmed);
     }
   }
-  return set.size > 0 ? set : null;
+  return { configured: true, origins, invalid };
 }
 
 function checkCsrfGuards(
   request: Request,
   allowCrossSite: boolean,
-  normalizedAllowedOrigins: Set<string> | null,
+  normalizedAllowedOrigins: NormalizedAllowedOrigins,
 ): Response | null {
   if (!isJsonContentType(request)) {
     return Response.json(
@@ -306,9 +335,27 @@ function checkCsrfGuards(
   if (!allowCrossSite && secFetchSite === "cross-site") {
     return Response.json({ error: "Cross-site requests are not allowed." }, { status: 403 });
   }
-  if (normalizedAllowedOrigins) {
+  if (normalizedAllowedOrigins.configured) {
+    if (normalizedAllowedOrigins.invalid.length > 0) {
+      return Response.json(
+        {
+          error:
+            "Origin allowlist is misconfigured: every allowedOrigins entry must be a valid http:// or https:// origin.",
+        },
+        { status: 403 },
+      );
+    }
+    if (normalizedAllowedOrigins.origins.size === 0) {
+      return Response.json(
+        {
+          error:
+            "Origin allowlist is misconfigured: allowedOrigins contains no valid origins.",
+        },
+        { status: 403 },
+      );
+    }
     const origin = normalizeOrigin(request.headers.get("origin"));
-    if (!origin || !normalizedAllowedOrigins.has(origin)) {
+    if (!origin || !normalizedAllowedOrigins.origins.has(origin)) {
       return Response.json({ error: "Origin is not allowed." }, { status: 403 });
     }
   }
@@ -333,6 +380,16 @@ async function namespaceIdempotencyKey(
 }
 
 function formatHandlerError(err: FlyMyAIError, exposeDetails: boolean): Response {
+  if (err instanceof FlyMyAIApprovalRequiredError) {
+    return Response.json(
+      {
+        error: "Execution is awaiting owner approval.",
+        code: err.code ?? "awaiting_approval",
+        execution_id: err.executionId,
+      },
+      { status: 409 },
+    );
+  }
   if (exposeDetails) {
     return Response.json(
       {
@@ -470,9 +527,15 @@ export function createFlyMyAINextHandler(
       }
       const body = rawBody as Record<string, unknown>;
 
+      const acceptHeader = (request.headers.get("accept") ?? "").toLowerCase();
+      const isUseChatBody =
+        Array.isArray(body["messages"]) || typeof body["trigger"] === "string";
       const wantStream =
         body["stream"] === true ||
-        (request.headers.get("accept") ?? "").includes("text/event-stream");
+        acceptHeader.includes("text/event-stream") ||
+        (body["stream"] !== false &&
+          isUseChatBody &&
+          !acceptHeader.includes("application/json"));
 
       const variables = options.mapVariables
         ? options.mapVariables(body)

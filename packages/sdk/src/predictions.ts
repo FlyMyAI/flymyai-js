@@ -10,7 +10,7 @@ import {
   parseShouldRetryHeader,
   redactSecrets,
 } from "./errors.js";
-import { generateIdempotencyKey } from "./http.js";
+import { generateIdempotencyKey, validateTimeoutMs } from "./http.js";
 import { parseJsonSseStream } from "./sse.js";
 import type {
   AsyncPredictionOptions,
@@ -132,6 +132,7 @@ interface ManagedResponse {
   signal: AbortSignal;
   isIdleTimedOut: () => boolean;
   touchStreamActivity: () => void;
+  pauseIdleTimer: () => void;
   cleanup: () => void;
 }
 
@@ -163,10 +164,14 @@ export class PredictionsResource {
     this.#maxRetries = Math.max(0, options.maxRetries ?? 2);
     this.#retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 500);
     this.#retryMaxDelayMs = Math.max(this.#retryBaseDelayMs, options.retryMaxDelayMs ?? 8_000);
-    this.#headersTimeoutMs = Math.max(100, options.predictTimeoutMs ?? 600_000);
+    this.#headersTimeoutMs = validateTimeoutMs(options.predictTimeoutMs, 600_000, "predictTimeoutMs");
     this.#streamIdleTimeoutMs =
       options.predictStreamIdleTimeoutMs !== undefined
-        ? Math.max(100, options.predictStreamIdleTimeoutMs)
+        ? validateTimeoutMs(
+            options.predictStreamIdleTimeoutMs,
+            600_000,
+            "predictStreamIdleTimeoutMs",
+          )
         : undefined;
   }
 
@@ -198,6 +203,7 @@ export class PredictionsResource {
       accept?: ((status: number) => boolean) | undefined;
       maxRetries?: number | undefined;
       idempotencyKey?: string | undefined;
+      streamIdle?: boolean | undefined;
     } = {},
   ): Promise<ManagedResponse> {
     const maxRetries = opts.maxRetries ?? this.#maxRetries;
@@ -252,9 +258,18 @@ export class PredictionsResource {
         }
       };
 
+      let bodyTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearBodyTimer = (): void => {
+        if (bodyTimer !== undefined) {
+          clearTimeout(bodyTimer);
+          bodyTimer = undefined;
+        }
+      };
+
       const cleanup = (): void => {
         clearTimeout(headersTimer);
         clearIdleTimer();
+        clearBodyTimer();
         opts.signal?.removeEventListener("abort", onAbort);
       };
 
@@ -291,14 +306,29 @@ export class PredictionsResource {
 
       if (accept(response.status)) {
         // Headers arrived: stop headers timer so long/queued predictions are never cut,
-        // keep caller AbortSignal attached until cleanup(), and optionally arm per-chunk idle timer.
+        // keep caller AbortSignal attached until cleanup().
+        // For SSE streams, optionally arm the per-chunk idle timer; for short JSON endpoints
+        // (asyncPredict/checkAsyncResult/openApiSchema), bound the body read by predictTimeoutMs
+        // instead of the SSE idle timer.
         clearTimeout(headersTimer);
-        touchStreamActivity();
+        if (opts.streamIdle) {
+          touchStreamActivity();
+        } else {
+          bodyTimer = setTimeout(() => {
+            controller.abort(
+              new FlyMyAITimeoutError(
+                `Prediction response body timed out after ${this.#headersTimeoutMs} ms`,
+                { idempotencyKey: opts.idempotencyKey, shouldRetry: false },
+              ),
+            );
+          }, this.#headersTimeoutMs);
+        }
         return {
           response,
           signal: controller.signal,
           isIdleTimedOut: () => idleTimedOut,
           touchStreamActivity,
+          pauseIdleTimer: clearIdleTimer,
           cleanup,
         };
       }
@@ -349,7 +379,7 @@ export class PredictionsResource {
         headers: this.headers("application/json"),
         body: buildFormData(payload),
       },
-      { signal: options?.signal },
+      { signal: options?.signal, streamIdle: true },
     );
 
     const events: unknown[] = [];
@@ -358,6 +388,7 @@ export class PredictionsResource {
         managed.response,
         managed.signal,
         managed.touchStreamActivity,
+        { pause: managed.pauseIdleTimer, resume: managed.touchStreamActivity },
       )) {
         if (isErrorEvent(event)) {
           throw new FlyMyAIStreamError(`Stream error: ${redactSecrets(JSON.stringify(event), this.#apiKey)}`, {
@@ -423,7 +454,7 @@ export class PredictionsResource {
         headers: this.headers("text/event-stream"),
         body: buildFormData(payload),
       },
-      { signal: options?.signal },
+      { signal: options?.signal, streamIdle: true },
     );
 
     try {
@@ -431,6 +462,7 @@ export class PredictionsResource {
         managed.response,
         managed.signal,
         managed.touchStreamActivity,
+        { pause: managed.pauseIdleTimer, resume: managed.touchStreamActivity },
       )) {
         received += 1;
         if (isErrorEvent(event)) {
@@ -594,9 +626,17 @@ export class PredictionsResource {
     );
     try {
       const data = (await managed.response.json()) as Record<string, unknown>;
+      // The gateway returns the bare OpenAPI document (`{ openapi, info, paths, ... }`);
+      // also accept a legacy wrapped `{ openapi_schema: {...} }` payload if present.
+      const wrapped =
+        data["openapi_schema"] &&
+        typeof data["openapi_schema"] === "object" &&
+        !Array.isArray(data["openapi_schema"])
+          ? (data["openapi_schema"] as Record<string, unknown>)
+          : data;
       return {
         ...data,
-        openapi_schema: (data["openapi_schema"] as Record<string, unknown>) ?? {},
+        openapi_schema: wrapped,
         status: typeof data["status"] === "number" ? data["status"] : managed.response.status,
       };
     } finally {

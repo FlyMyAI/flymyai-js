@@ -145,6 +145,23 @@ export class FlyMyAITimeoutError extends FlyMyAIError {
   }
 }
 
+export class FlyMyAIApprovalRequiredError extends FlyMyAIError {
+  readonly executionId: string;
+
+  constructor(executionId: string, options: FlyMyAIErrorOptions = {}) {
+    super(
+      `Execution ${executionId} is paused awaiting owner approval.`,
+      {
+        ...options,
+        code: options.code ?? "awaiting_approval",
+        shouldRetry: false,
+      },
+    );
+    this.name = "FlyMyAIApprovalRequiredError";
+    this.executionId = executionId;
+  }
+}
+
 export class FlyMyAIStreamError extends FlyMyAIError {
   readonly eventsReceived: number;
   readonly data: unknown;

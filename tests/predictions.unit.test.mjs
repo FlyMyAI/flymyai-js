@@ -360,10 +360,18 @@ test("predictions.predictAsync polls 425 pending until 200 and openApiSchema par
         );
       }
       if (u.endsWith("/openapi.json")) {
-        return new Response(JSON.stringify({ openapi_schema: { openapi: "3.1.0" } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+        // Real gateway returns the bare OpenAPI document without an `openapi_schema` wrapper (N3).
+        return new Response(
+          JSON.stringify({
+            openapi: "3.1.0",
+            info: { title: "flux-schnell-lora", version: "1.0.0" },
+            paths: { "/predict": { post: { summary: "Run model" } } },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
       }
       throw new Error(`Unexpected URL: ${u}`);
     },
@@ -380,4 +388,78 @@ test("predictions.predictAsync polls 425 pending until 200 and openApiSchema par
   const schema = await client.predictions.openApiSchema("flymyai/flux-schnell-lora");
   assert.equal(schema.status, 200);
   assert.equal(schema.openapi_schema["openapi"], "3.1.0");
+  assert.ok(schema.openapi_schema["paths"]);
+});
+
+test("predictions pauses idle timer during slow consumer yield, skips idle timer on JSON endpoints, and rejects non-finite timeouts (N5)", async () => {
+  // 1) Non-finite / out-of-range timeouts rejected immediately instead of overflowing setTimeout to 1ms.
+  assert.throws(
+    () => new FlyMyAI({ apiKey: "fly-test-pred-key-123456", predictTimeoutMs: Infinity }),
+    FlyMyAIError,
+  );
+  assert.throws(
+    () => new FlyMyAI({ apiKey: "fly-test-pred-key-123456", predictTimeoutMs: Number.NaN }),
+    FlyMyAIError,
+  );
+  assert.throws(
+    () => new FlyMyAI({ apiKey: "fly-test-pred-key-123456", predictStreamIdleTimeoutMs: Infinity }),
+    FlyMyAIError,
+  );
+  assert.throws(
+    () => new FlyMyAI({ apiKey: "fly-test-pred-key-123456", timeoutMs: Number.NaN }),
+    FlyMyAIError,
+  );
+
+  // 2) Slow consumer on stream() taking 180ms per event with predictStreamIdleTimeoutMs=100 succeeds.
+  const encoder = new TextEncoder();
+  const client = new FlyMyAI({
+    apiKey: "fly-test-pred-key-123456",
+    predictTimeoutMs: 5000,
+    predictStreamIdleTimeoutMs: 100,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.endsWith("/predict/stream/")) {
+        const stream = new ReadableStream({
+          async start(controller) {
+            controller.enqueue(encoder.encode('data: {"step": 1}\n\n'));
+            await new Promise((r) => setTimeout(r, 40));
+            controller.enqueue(encoder.encode('data: {"step": 2}\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      if (u.endsWith("/openapi.json")) {
+        // Chunked JSON body taking 160ms total (> predictStreamIdleTimeoutMs=100) must NOT be killed as idle.
+        const stream = new ReadableStream({
+          async start(controller) {
+            controller.enqueue(encoder.encode('{"openapi":"3.1.0",'));
+            await new Promise((r) => setTimeout(r, 80));
+            controller.enqueue(encoder.encode('"info":{"title":"slow-json"},'));
+            await new Promise((r) => setTimeout(r, 80));
+            controller.enqueue(encoder.encode('"paths":{}}'));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    },
+  });
+
+  const received = [];
+  for await (const ev of client.predictions.stream({ prompt: "slow" }, "flymyai/test")) {
+    received.push(ev.step);
+    await new Promise((r) => setTimeout(r, 180));
+  }
+  assert.deepEqual(received, [1, 2]);
+
+  const jsonSchema = await client.predictions.openApiSchema("flymyai/test");
+  assert.equal(jsonSchema.openapi_schema["openapi"], "3.1.0");
 });

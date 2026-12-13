@@ -10,6 +10,27 @@ import type { FlyMyAIClientOptions, RequestOptions } from "./types.js";
 export const DEFAULT_BASE_URL = "https://backend.flymy.ai";
 export const DEFAULT_GATEWAY_BASE_URL = "https://api.flymy.ai";
 export const SDK_VERSION = "0.1.0";
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Validates that a timeout option is a finite number in [100, 2^31 - 1] ms so
+ * `Infinity`, `NaN`, or oversized values never overflow Node's 32-bit timer into 1 ms.
+ */
+export function validateTimeoutMs(
+  value: number | undefined,
+  fallback: number,
+  optionName: string,
+): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 100 || value > MAX_TIMEOUT_MS) {
+    throw new FlyMyAIError(
+      `Invalid ${optionName}: expected a finite number between 100 and ${MAX_TIMEOUT_MS} ms.`,
+    );
+  }
+  return Math.trunc(value);
+}
 
 export interface HttpRequestSpec {
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -116,14 +137,14 @@ export class HttpTransport {
     this.#maxRetries = Math.max(0, options.maxRetries ?? 2);
     this.#retryBaseDelayMs = Math.max(10, options.retryBaseDelayMs ?? 300);
     this.#retryMaxDelayMs = Math.max(this.#retryBaseDelayMs, options.retryMaxDelayMs ?? 8000);
-    this.#defaultTimeoutMs = Math.max(100, options.timeoutMs ?? 60_000);
+    this.#defaultTimeoutMs = validateTimeoutMs(options.timeoutMs, 60_000, "timeoutMs");
     this.#userAgent = options.userAgent ?? `@flymyai/sdk/${SDK_VERSION}`;
   }
 
   async request<T>(spec: HttpRequestSpec): Promise<T> {
     const url = buildUrl(this.baseUrl, spec.path, spec.query);
     const opts = spec.options;
-    const timeoutMs = opts?.timeoutMs ?? this.#defaultTimeoutMs;
+    const timeoutMs = validateTimeoutMs(opts?.timeoutMs, this.#defaultTimeoutMs, "timeoutMs");
     const idempotencyKey =
       opts?.idempotencyKey ?? (spec.requireIdempotencyKey ? generateIdempotencyKey() : undefined);
 
