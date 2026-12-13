@@ -54,11 +54,31 @@ export const POST = createFlyMyAINextHandler({
     return session?.user?.id ?? null;
   },
   // Allowlist visitor input explicitly into deployment variables
-  mapVariables: (body) => ({
-    prompt: typeof body.prompt === "string" ? body.prompt : "",
-  }),
-  // Optional: enforce same-origin allowlist in addition to built-in JSON + Sec-Fetch-Site checks
-  allowedOrigins: [process.env.NEXT_PUBLIC_APP_URL!],
+  // (works with both Vercel AI SDK useChat `messages` arrays and direct `{ prompt }` JSON).
+  mapVariables: (body) => {
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const lastUser = [...messages]
+      .reverse()
+      .find((m) => m && typeof m === "object" && (m as Record<string, unknown>).role === "user") as
+      | Record<string, unknown>
+      | undefined;
+    const textFromParts = Array.isArray(lastUser?.parts)
+      ? lastUser.parts
+          .filter((p) => p && typeof p === "object" && (p as Record<string, unknown>).type === "text")
+          .map((p) => String((p as Record<string, unknown>).text ?? ""))
+          .join("")
+      : undefined;
+    const prompt =
+      textFromParts ??
+      (typeof lastUser?.content === "string"
+        ? lastUser.content
+        : typeof body.prompt === "string"
+          ? body.prompt
+          : "");
+    return { prompt };
+  },
+  // Optional: enforce same-origin allowlist (normalized via new URL(o).origin; trailing slashes/empty ignored)
+  allowedOrigins: [process.env.NEXT_PUBLIC_APP_URL],
   // includePrices defaults to false so your cost basis is not exposed to end users
   includePrices: false,
 });

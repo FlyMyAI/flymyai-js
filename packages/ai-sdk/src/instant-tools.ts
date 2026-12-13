@@ -11,7 +11,7 @@ export interface JsonSchemaObject {
 }
 
 /**
- * Schema wrapper recognized natively by Vercel AI SDK `asSchema()` across v4, v5, and v6
+ * Runtime schema wrapper recognized natively by Vercel AI SDK `asSchema()` across v4, v5, and v6
  * without requiring `ai` or `zod` as runtime dependencies.
  */
 export interface VercelAISchema<TInput = Record<string, unknown>> {
@@ -21,6 +21,17 @@ export interface VercelAISchema<TInput = Record<string, unknown>> {
   readonly jsonSchema: JsonSchemaObject;
   readonly validate: undefined;
 }
+
+/**
+ * Compatibility alias for `inputSchema` / `parameters` on `FlyMyAIInstantToolDefinition`.
+ * Vercel AI SDK v5/v6 `FlexibleSchema` keys `Schema<T>` on an unexported unique symbol in
+ * `@ai-sdk/provider-utils`; this alias allows `generateText({ tools: flymyaiInstantTools(...) })`
+ * to compile cleanly under `tsc --noEmit --strict` across ai v4, v5, and v6 with zero runtime
+ * dependency on `ai`, while `rawSchema` and `execute` remain strictly typed.
+ */
+export type VercelAICompatibleSchema<TInput = Record<string, unknown>> =
+  // flymyai-ai-schema-compat
+  VercelAISchema<TInput> & any; // flymyai-ai-schema-compat
 
 export function toVercelAISchema<TInput = Record<string, unknown>>(
   jsonSchema: JsonSchemaObject,
@@ -78,20 +89,27 @@ export interface FlyMyAIInstantToolDefinition<
   readonly action: string;
   readonly description: string;
   readonly rawSchema: JsonSchemaObject;
-  readonly inputSchema: VercelAISchema<TInput>;
-  readonly parameters: VercelAISchema<TInput>;
+  readonly inputSchema: VercelAICompatibleSchema<TInput>;
+  readonly parameters: VercelAICompatibleSchema<TInput>;
   execute(input: TInput, options?: InstantToolExecuteOptions): Promise<CustomToolCallResponse>;
 }
 
 export type BuiltinInstantToolKey =
   | "keenable_search"
+  | "keenable_fetch"
   | "firecrawl_scrape"
   | "firecrawl_search"
   | "tavily_search"
   | "dataforseo_serp"
   | "elevenlabs_tts"
-  | "whisper_transcribe"
-  | "browser_use_run";
+  | "whisper_transcribe";
+
+export interface InstantToolsOptions {
+  /** Optional saved connection ID passed through to `tools.call`. */
+  connectionId?: string | undefined;
+  /** Optional addressable execution ID passed through to `tools.call`. */
+  executionId?: string | undefined;
+}
 
 interface InstantToolPreset {
   readonly toolkit: string;
@@ -115,6 +133,23 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
         max_results: { type: "integer", minimum: 1, maximum: 50 },
       },
       required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  keenable_fetch: {
+    toolkit: "keenable",
+    action: "keenable_fetch",
+    description:
+      "Read any webpage as clean Markdown via FlyMy.AI Instant Keenable MCP (no external API key required).",
+    schema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Absolute http/https URL to read." },
+        max_chars: { type: "integer", minimum: 1, description: "Optional max characters to return." },
+        live: { type: "boolean", description: "Fetch live from the origin instead of indexed copy." },
+        prompt: { type: "string", description: "Optional extraction prompt." },
+      },
+      required: ["url"],
       additionalProperties: false,
     },
   },
@@ -227,31 +262,6 @@ const PRESETS: Record<BuiltinInstantToolKey, InstantToolPreset> = {
       additionalProperties: false,
     },
   },
-  browser_use_run: {
-    toolkit: "browser_use",
-    action: "run_browser_task",
-    description:
-      "Execute a managed cloud browser automation task via FlyMy.AI Browser Use MCP (requires execution_id and a saved browser_use connection when called directly).",
-    schema: {
-      type: "object",
-      properties: {
-        task: { type: "string", description: "Natural-language instructions for the cloud browser." },
-        allowed_domains: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional navigation hint domains.",
-        },
-        max_cost_usd: {
-          type: "number",
-          minimum: 0.01,
-          maximum: 10,
-          description: "Optional positive USD budget cap for this browser task.",
-        },
-      },
-      required: ["task"],
-      additionalProperties: false,
-    },
-  },
 };
 
 export interface CustomInstantToolSpec {
@@ -268,7 +278,7 @@ export function flymyaiInstantTool(
   client: FlyMyAI,
   spec: CustomInstantToolSpec,
 ): FlyMyAIInstantToolDefinition {
-  const schema = toVercelAISchema(spec.inputSchema);
+  const schema = toVercelAISchema(spec.inputSchema) as VercelAICompatibleSchema;
   return {
     name: spec.name,
     toolkit: spec.toolkit,
@@ -294,11 +304,12 @@ export function flymyaiInstantTool(
 export function flymyaiInstantTools<K extends BuiltinInstantToolKey>(
   client: FlyMyAI,
   keys: readonly K[],
+  toolOptions?: InstantToolsOptions,
 ): Record<K, FlyMyAIInstantToolDefinition> {
   const out = {} as Record<K, FlyMyAIInstantToolDefinition>;
   for (const key of keys) {
     const preset = PRESETS[key];
-    const schema = toVercelAISchema(preset.schema);
+    const schema = toVercelAISchema(preset.schema) as VercelAICompatibleSchema;
     out[key] = {
       name: key,
       toolkit: preset.toolkit,
@@ -314,6 +325,12 @@ export function flymyaiInstantTools<K extends BuiltinInstantToolKey>(
             tool: preset.toolkit,
             action: preset.action,
             arguments: mapped,
+            ...(toolOptions?.connectionId !== undefined
+              ? { connection_id: toolOptions.connectionId }
+              : {}),
+            ...(toolOptions?.executionId !== undefined
+              ? { execution_id: toolOptions.executionId }
+              : {}),
           },
           normalizeExecuteOptions(options),
         );

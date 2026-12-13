@@ -130,7 +130,8 @@ function errorMessage(error: unknown): string {
 interface ManagedResponse {
   response: Response;
   signal: AbortSignal;
-  isTimedOut: () => boolean;
+  isIdleTimedOut: () => boolean;
+  touchStreamActivity: () => void;
   cleanup: () => void;
 }
 
@@ -146,7 +147,8 @@ export class PredictionsResource {
   #maxRetries: number;
   #retryBaseDelayMs: number;
   #retryMaxDelayMs: number;
-  #timeoutMs: number;
+  #headersTimeoutMs: number;
+  #streamIdleTimeoutMs: number | undefined;
 
   constructor(options: FlyMyAIClientOptions, defaultGatewayBaseUrl: string) {
     this.#apiKey = options.apiKey.trim();
@@ -161,7 +163,11 @@ export class PredictionsResource {
     this.#maxRetries = Math.max(0, options.maxRetries ?? 2);
     this.#retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 500);
     this.#retryMaxDelayMs = Math.max(this.#retryBaseDelayMs, options.retryMaxDelayMs ?? 8_000);
-    this.#timeoutMs = Math.max(100, options.timeoutMs ?? 600_000);
+    this.#headersTimeoutMs = Math.max(100, options.predictTimeoutMs ?? 600_000);
+    this.#streamIdleTimeoutMs =
+      options.predictStreamIdleTimeoutMs !== undefined
+        ? Math.max(100, options.predictStreamIdleTimeoutMs)
+        : undefined;
   }
 
   private retryDelayMs(retriesDone: number, headers?: Headers): number {
@@ -205,22 +211,50 @@ export class PredictionsResource {
         });
       }
       const controller = new AbortController();
-      let timedOut = false;
+      let headersTimedOut = false;
+      let idleTimedOut = false;
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
       const onAbort = (): void => {
         controller.abort(opts.signal?.reason ?? new FlyMyAIError("Request aborted"));
       };
       opts.signal?.addEventListener("abort", onAbort, { once: true });
-      const timer = setTimeout(() => {
-        timedOut = true;
+      const headersTimer = setTimeout(() => {
+        headersTimedOut = true;
         controller.abort(
-          new FlyMyAITimeoutError(`Prediction request timed out after ${this.#timeoutMs} ms`, {
-            idempotencyKey: opts.idempotencyKey,
-          }),
+          new FlyMyAITimeoutError(
+            `Prediction headers timed out after ${this.#headersTimeoutMs} ms`,
+            { idempotencyKey: opts.idempotencyKey },
+          ),
         );
-      }, this.#timeoutMs);
+      }, this.#headersTimeoutMs);
+
+      const clearIdleTimer = (): void => {
+        if (idleTimer !== undefined) {
+          clearTimeout(idleTimer);
+          idleTimer = undefined;
+        }
+      };
+
+      const touchStreamActivity = (): void => {
+        clearIdleTimer();
+        if (this.#streamIdleTimeoutMs !== undefined) {
+          const idleMs = this.#streamIdleTimeoutMs;
+          idleTimer = setTimeout(() => {
+            idleTimedOut = true;
+            controller.abort(
+              new FlyMyAITimeoutError(
+                `Prediction stream became idle for ${idleMs} ms`,
+                { idempotencyKey: opts.idempotencyKey, shouldRetry: false },
+              ),
+            );
+          }, idleMs);
+        }
+      };
 
       const cleanup = (): void => {
-        clearTimeout(timer);
+        clearTimeout(headersTimer);
+        clearIdleTimer();
         opts.signal?.removeEventListener("abort", onAbort);
       };
 
@@ -243,11 +277,11 @@ export class PredictionsResource {
           await sleepAbortable(this.retryDelayMs(attempt), opts.signal);
           continue;
         }
-        if (timedOut) {
-          throw new FlyMyAITimeoutError(`Prediction request timed out after ${this.#timeoutMs} ms`, {
-            idempotencyKey: opts.idempotencyKey,
-            cause: error,
-          });
+        if (headersTimedOut) {
+          throw new FlyMyAITimeoutError(
+            `Prediction headers timed out after ${this.#headersTimeoutMs} ms`,
+            { idempotencyKey: opts.idempotencyKey, cause: error },
+          );
         }
         throw new FlyMyAIError(
           `Request failed after ${attempt + 1} attempt(s): ${redactSecrets(errorMessage(error), this.#apiKey)}`,
@@ -256,11 +290,15 @@ export class PredictionsResource {
       }
 
       if (accept(response.status)) {
-        // Keep signal and timeout active until caller finishes consuming the body or stream.
+        // Headers arrived: stop headers timer so long/queued predictions are never cut,
+        // keep caller AbortSignal attached until cleanup(), and optionally arm per-chunk idle timer.
+        clearTimeout(headersTimer);
+        touchStreamActivity();
         return {
           response,
           signal: controller.signal,
-          isTimedOut: () => timedOut,
+          isIdleTimedOut: () => idleTimedOut,
+          touchStreamActivity,
           cleanup,
         };
       }
@@ -316,7 +354,11 @@ export class PredictionsResource {
 
     const events: unknown[] = [];
     try {
-      for await (const event of parseJsonSseStream(managed.response, managed.signal)) {
+      for await (const event of parseJsonSseStream(
+        managed.response,
+        managed.signal,
+        managed.touchStreamActivity,
+      )) {
         if (isErrorEvent(event)) {
           throw new FlyMyAIStreamError(`Stream error: ${redactSecrets(JSON.stringify(event), this.#apiKey)}`, {
             eventsReceived: events.length + 1,
@@ -333,10 +375,11 @@ export class PredictionsResource {
       ) {
         throw error;
       }
-      if (managed.isTimedOut()) {
-        throw new FlyMyAITimeoutError(`Prediction timed out after ${this.#timeoutMs} ms`, {
-          cause: error,
-        });
+      if (managed.isIdleTimedOut()) {
+        throw new FlyMyAITimeoutError(
+          `Prediction stream became idle for ${this.#streamIdleTimeoutMs ?? 0} ms`,
+          { shouldRetry: false, cause: error },
+        );
       }
       if (options?.signal?.aborted) {
         throw new FlyMyAIError("Request aborted", { cause: options.signal.reason });
@@ -384,7 +427,11 @@ export class PredictionsResource {
     );
 
     try {
-      for await (const event of parseJsonSseStream(managed.response, managed.signal)) {
+      for await (const event of parseJsonSseStream(
+        managed.response,
+        managed.signal,
+        managed.touchStreamActivity,
+      )) {
         received += 1;
         if (isErrorEvent(event)) {
           throw new FlyMyAIStreamError(`Stream error: ${redactSecrets(JSON.stringify(event), this.#apiKey)}`, {
@@ -402,10 +449,11 @@ export class PredictionsResource {
       ) {
         throw error;
       }
-      if (managed.isTimedOut()) {
-        throw new FlyMyAITimeoutError(`Prediction stream timed out after ${this.#timeoutMs} ms`, {
-          cause: error,
-        });
+      if (managed.isIdleTimedOut()) {
+        throw new FlyMyAITimeoutError(
+          `Prediction stream became idle for ${this.#streamIdleTimeoutMs ?? 0} ms`,
+          { shouldRetry: false, cause: error },
+        );
       }
       if (options?.signal?.aborted) {
         throw new FlyMyAIError("Request aborted", { cause: options.signal.reason });
@@ -534,7 +582,7 @@ export class PredictionsResource {
   ): Promise<OpenAPISchemaResponse> {
     const [user, modelName] = parseModelSlug(model);
     const managed = await this.send(
-      `${this.baseUrl}/${user}/${modelName}/openapi-schema`,
+      `${this.baseUrl}/${user}/${modelName}/openapi.json`,
       {
         method: "GET",
         headers: this.headers("application/json"),

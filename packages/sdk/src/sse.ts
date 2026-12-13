@@ -12,6 +12,7 @@ const MAX_PARSE_ERROR_PREVIEW_CHARS = 200;
 export async function* parseJsonSseStream(
   response: Response,
   signal?: AbortSignal,
+  onChunk?: () => void,
 ): AsyncGenerator<unknown> {
   const reader = response.body?.getReader();
   if (!reader) {
@@ -61,6 +62,9 @@ export async function* parseJsonSseStream(
       const { done, value } = await reader.read();
       if (signal?.aborted) {
         throw signal.reason ?? new FlyMyAIError("Request aborted");
+      }
+      if (!done && value && value.byteLength > 0) {
+        onChunk?.();
       }
 
       const chunk = done

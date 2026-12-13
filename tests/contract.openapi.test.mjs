@@ -84,14 +84,14 @@ test("all @flymyai/sdk and @flymyai/ai-sdk requests conform to committed OpenAPI
   // Also verify @flymyai/ai-sdk instant tools conform to OpenAPI.
   const instant = flymyaiInstantTools(client, [
     "keenable_search",
+    "keenable_fetch",
     "firecrawl_scrape",
     "elevenlabs_tts",
-    "browser_use_run",
   ]);
   await instant.keenable_search.execute({ query: "vercel eve" });
+  await instant.keenable_fetch.execute({ url: "https://flymy.ai/skill.md", max_chars: 2000 });
   await instant.firecrawl_scrape.execute({ url: "https://linear.app/pricing", only_main_content: true });
   await instant.elevenlabs_tts.execute({ text: "Hello world" });
-  await instant.browser_use_run.execute({ task: "Check status page" });
 
   assert.equal(verifiedEndpoints.length, 39);
 });

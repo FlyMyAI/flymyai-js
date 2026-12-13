@@ -239,9 +239,10 @@ export class HttpTransport {
         if (opts?.signal?.aborted) {
           throw rawErr;
         }
-        const err = timedOut && !(rawErr instanceof FlyMyAITimeoutError)
+        const err = timedOut
           ? new FlyMyAITimeoutError(`Request to ${spec.path} timed out after ${timeoutMs} ms`, {
               idempotencyKey,
+              shouldRetry: !got2xxHeaders,
               cause: rawErr,
             })
           : rawErr;

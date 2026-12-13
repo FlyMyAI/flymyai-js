@@ -63,10 +63,10 @@ test("flymyaiInstantTools works directly inside real Vercel AI SDK generateText(
     const resolved = asSchema(def.inputSchema);
     assert.equal(resolved.jsonSchema.additionalProperties, false, `Preset ${key} must forbid extras`);
   }
-  assert.equal(tools.browser_use_run.action, "run_browser_task");
+  assert.equal(tools.keenable_fetch.action, "keenable_fetch");
   assert.ok("only_main_content" in tools.firecrawl_scrape.rawSchema.properties);
   assert.ok(!("onlyMainContent" in tools.firecrawl_scrape.rawSchema.properties));
-  assert.ok(!("profile_id" in tools.browser_use_run.rawSchema.properties));
+  assert.ok("url" in tools.keenable_fetch.rawSchema.properties);
 
   // Run a REAL Vercel AI SDK generateText() invocation that executes a tool call and passes abortSignal.
   const ac = new AbortController();
@@ -286,7 +286,8 @@ test("createFlyMyAINextHandler enforces CSRF guards, verified session auth, and 
     client,
     deploymentId: "dep_1",
     getExternalUserId: resolveVerifiedSession,
-    allowedOrigins: ["https://app.local"],
+    // Verify trailing slash and undefined entries are normalized safely.
+    allowedOrigins: ["https://app.local/", undefined, ""],
   });
 
   // 1) Non-JSON content-type blocked (CSRF defense)
@@ -545,6 +546,146 @@ test("createFlyMyAINextHandler hides prices by default, namespaces idempotency k
   assert.deepEqual(
     finalMsg.parts.map((p) => p.type),
     ["step-start", "text", "data-flymy-cost"],
+  );
+});
+
+test("createFlyMyAINextHandler handles staged-release fallback connect_required, beforeRun ordering, 409 mapping, and failed SSE error chunk", async () => {
+  const events = [];
+  const client = new FlyMyAI({
+    apiKey: "fly-staged-key-1234567890",
+    maxRetries: 0,
+    fetch: async (url) => {
+      const u = String(url);
+      events.push(u);
+      if (u.includes("/access/")) {
+        // Real backend behavior during staged release: access returns ONLY candidate requirements.
+        return jsonResponse({
+          deployment: { public_id: "dep_staged" },
+          active_version: { public_id: "ver_active" },
+          candidate_version: { public_id: "ver_candidate" },
+          requirements: [
+            {
+              agent_version: "ver_candidate",
+              slot: "linear",
+              toolkit_slug: "linear",
+              cardinality: "exactly_one",
+              connection_required: true,
+              hosted_setup_supported: true,
+            },
+          ],
+          principals: [],
+          connections: [],
+          bindings: [],
+        });
+      }
+      if (u.endsWith("/run/")) {
+        return jsonResponse(
+          { connections: ["Access slot 'gmail' requires exactly one connection."] },
+          400,
+        );
+      }
+      if (u.includes("/connect-session/")) {
+        return jsonResponse(
+          { redirect_url: "https://app.flymy.ai/connect/staged_gmail", expires_at: "2026-12-12T00:00:00Z", provider: "composio" },
+          201,
+        );
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+
+  // 1) beforeRun runs BEFORE access / connect-session so rate limits protect connect sessions too.
+  const rateLimitedHandler = createFlyMyAINextHandler({
+    client,
+    deploymentId: "dep_staged",
+    getExternalUserId: resolveVerifiedSession,
+    beforeRun: () => Response.json({ error: "Too fast" }, { status: 429 }),
+  });
+  const rlRes = await rateLimitedHandler(
+    new Request("https://app.local/api/agent", {
+      method: "POST",
+      headers: { cookie: "__Host-session=sess_tok_cust_7", "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "hi" }),
+    }),
+  );
+  assert.equal(rlRes.status, 429);
+  assert.equal(events.length, 0, "beforeRun must run before /access/ or /connect-session/");
+
+  // 2) Staged release run 400 missing-slot falls back cleanly to hosted connect_required.
+  const stagedHandler = createFlyMyAINextHandler({
+    client,
+    deploymentId: "dep_staged",
+    getExternalUserId: resolveVerifiedSession,
+  });
+  const stagedRes = await stagedHandler(
+    new Request("https://app.local/api/agent", {
+      method: "POST",
+      headers: { cookie: "__Host-session=sess_tok_cust_7", "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "hi" }),
+    }),
+  );
+  assert.equal(stagedRes.status, 200);
+  const stagedBody = await stagedRes.json();
+  assert.equal(stagedBody.status, "connect_required");
+  assert.equal(stagedBody.connect_sessions.gmail.redirect_url, "https://app.flymy.ai/connect/staged_gmail");
+
+  // 3) 409 idempotency_key_reused maps to HTTP 409 (not 502).
+  const conflictClient = new FlyMyAI({
+    apiKey: "fly-conflict-key-1234567890",
+    maxRetries: 0,
+    fetch: async () => jsonResponse({ code: "idempotency_key_reused", detail: "reused" }, 409),
+  });
+  const conflictHandler = createFlyMyAINextHandler({
+    client: conflictClient,
+    deploymentId: "dep_c",
+    getExternalUserId: resolveVerifiedSession,
+    autoConnectCheck: false,
+  });
+  const cRes = await conflictHandler(
+    new Request("https://app.local/api/agent", {
+      method: "POST",
+      headers: { cookie: "__Host-session=sess_tok_cust_7", "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "hi" }),
+    }),
+  );
+  assert.equal(cRes.status, 409);
+
+  // 4) Failed run emits { type: "error", errorText } chunk in UI Stream v1.
+  const failClient = new FlyMyAI({
+    apiKey: "fly-fail-key-1234567890",
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.endsWith("/run/")) return jsonResponse({ id: "exec_fail", status: "running" }, 202);
+      if (u.includes("/status/")) return jsonResponse({ status: "failed", is_settled: true });
+      return jsonResponse({ id: "exec_fail", status: "failed", error: "upstream error", agent_result: null });
+    },
+  });
+  const failHandler = createFlyMyAINextHandler({
+    client: failClient,
+    deploymentId: "dep_fail",
+    getExternalUserId: resolveVerifiedSession,
+    autoConnectCheck: false,
+    waitOptions: { pollIntervalMs: 50 },
+  });
+  const fRes = await failHandler(
+    new Request("https://app.local/api/agent", {
+      method: "POST",
+      headers: {
+        cookie: "__Host-session=sess_tok_cust_7",
+        "content-type": "application/json",
+        accept: "text/event-stream",
+      },
+      body: JSON.stringify({ prompt: "hi", stream: true }),
+    }),
+  );
+  const fFrames = (await fRes.text())
+    .trim()
+    .split("\n\n")
+    .slice(0, -1)
+    .map((l) => JSON.parse(l.replace(/^data:\s*/, "")));
+  assert.deepEqual(
+    fFrames.map((e) => e.type),
+    ["start", "error", "finish"],
   );
 });
 

@@ -239,7 +239,10 @@ test("timeoutMs and signal remain active while reading a slow response body and 
     },
   });
 
-  await assert.rejects(() => client.me(), FlyMyAITimeoutError);
+  await assert.rejects(
+    () => client.me(),
+    (err) => err instanceof FlyMyAITimeoutError && err.shouldRetry === false,
+  );
   assert.equal(calls, 1, "Must never retry after HTTP 200 headers arrived");
 });
 
@@ -273,12 +276,34 @@ test("executions.wait polls with view=bounded_v1, handles archived/poll_complete
     pollIntervalMs: 50,
     waitTimeoutMs: 5000,
     timeoutMs: 1000,
+    stopOnApprovalWait: true,
     onStatus: (s) => observed.push(s.status),
   });
 
   assert.equal(detail.id, "exec_99");
   assert.ok(urls[0].includes("view=bounded_v1"));
   assert.deepEqual(observed, ["pending", "running"]);
+
+  // Default stopOnApprovalWait: false keeps waiting past owner-approval poll_complete until settled.
+  let approvalPolls = 0;
+  const approvalClient = new FlyMyAI({
+    apiKey: "fly-poll-key-1234567890",
+    fetch: async (url) => {
+      if (String(url).includes("/status/")) {
+        approvalPolls += 1;
+        if (approvalPolls === 1) {
+          return jsonResponse({ status: "running", is_settled: false, poll_complete: true });
+        }
+        return jsonResponse({ status: "completed", is_settled: true, poll_complete: true });
+      }
+      return jsonResponse({ id: "exec_appr", status: "completed", agent_result: { ok: true } });
+    },
+  });
+  const settledAfterApproval = await approvalClient.executions.wait("exec_appr", {
+    pollIntervalMs: 50,
+  });
+  assert.equal(approvalPolls, 2);
+  assert.equal(settledAfterApproval.status, "completed");
 
   // Also verify archived status settles immediately.
   const archivedClient = new FlyMyAI({

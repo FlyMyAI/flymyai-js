@@ -368,6 +368,12 @@ export interface WaitOptions {
   waitTimeoutMs?: number | undefined;
   /** Per-HTTP-request timeout in milliseconds for each status/detail poll. */
   timeoutMs?: number | undefined;
+  /**
+   * When true, returns as soon as the backend signals `poll_complete: true` (including
+   * when the run is paused awaiting owner approval while status stays `running`).
+   * Defaults to `false` (waits until `is_settled === true` or a terminal status).
+   */
+  stopOnApprovalWait?: boolean | undefined;
   signal?: AbortSignal | undefined;
   onStatus?: ((status: AgentExecutionStatus) => void) | undefined;
 }
@@ -419,6 +425,18 @@ export interface FlyMyAIClientOptions {
   maxRetries?: number | undefined;
   retryBaseDelayMs?: number | undefined;
   retryMaxDelayMs?: number | undefined;
+  /** Per-request HTTP timeout in milliseconds for Agents API calls (default 60,000 ms). */
   timeoutMs?: number | undefined;
+  /**
+   * Headers timeout in milliseconds for `client.predictions` calls (default 600,000 ms).
+   * Separate from Agents `timeoutMs` so short agent HTTP timeouts never cut queued model jobs.
+   */
+  predictTimeoutMs?: number | undefined;
+  /**
+   * Optional per-chunk idle timeout in milliseconds for `predictions.predict` / `stream`.
+   * Resets on every chunk received; when unset (default), active streams are never cut by an
+   * idle timer while caller `AbortSignal` remains active for the full stream lifetime.
+   */
+  predictStreamIdleTimeoutMs?: number | undefined;
   userAgent?: string | undefined;
 }

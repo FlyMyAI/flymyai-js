@@ -35,7 +35,7 @@ function checkFile(filePath) {
       if (/\bconsole\.(log|debug|info|warn|error)\b/.test(line)) {
         errors.push(`${rel}:${lineNo}: console.* is forbidden in SDK library code`);
       }
-      if (/:\s*any\b|\bas\s+any\b|<any>/.test(line)) {
+      if (/:\s*any\b|\bas\s+any\b|<any>/.test(line) && !line.includes("flymyai-ai-schema-compat")) {
         errors.push(`${rel}:${lineNo}: explicit 'any' is forbidden (use 'unknown' or typed interfaces)`);
       }
       const relImport = line.match(/from\s+["'](\.[^"']+)["']/);

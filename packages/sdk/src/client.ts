@@ -324,9 +324,9 @@ export class ExecutionsResource {
       options.onStatus?.(current);
 
       const isDone =
-        current.poll_complete === true ||
         current.is_settled === true ||
-        TERMINAL_EXECUTION_STATUSES.has(current.status);
+        TERMINAL_EXECUTION_STATUSES.has(current.status) ||
+        (options.stopOnApprovalWait === true && current.poll_complete === true);
       if (isDone) {
         return this.get(publicId, reqOpts);
       }

@@ -59,6 +59,25 @@ function isSlotRequired(req: AgentAccessRequirement): boolean {
   return cardinality === "exactly_one" || cardinality === "one_or_more";
 }
 
+function extractMissingSlotFromRunError(err: FlyMyAIError): string | null {
+  if (err.status !== 400) {
+    return null;
+  }
+  const pattern = /Access slot ['"]([^'"]+)['"] requires (?:exactly|at least) one connection/i;
+  const direct = err.message.match(pattern);
+  if (direct?.[1]) {
+    return direct[1];
+  }
+  if (err.details && typeof err.details === "object") {
+    const raw = JSON.stringify(err.details);
+    const nested = raw.match(pattern);
+    if (nested?.[1]) {
+      return nested[1];
+    }
+  }
+  return null;
+}
+
 function extractResultText(execution: AgentExecutionDetail): string {
   const result = execution.agent_result;
   if (typeof result === "string") {
@@ -109,11 +128,41 @@ function buildSseResponse(events: readonly unknown[]): Response {
   });
 }
 
+function buildConnectRequiredResponse(
+  deploymentId: string,
+  missingSlots: readonly MissingSlotInfo[],
+  connectSessions: Readonly<Record<string, ConnectSessionResponse>>,
+  wantStream: boolean,
+): Response {
+  if (wantStream) {
+    return buildSseResponse([
+      { type: "start", messageId: `flymy_connect_${deploymentId}` },
+      {
+        type: "data-flymy-connect-required",
+        data: {
+          missingSlots,
+          connectSessions,
+        },
+      },
+      { type: "finish" },
+    ]);
+  }
+  return Response.json(
+    {
+      status: "connect_required",
+      missing_slots: missingSlots,
+      connect_sessions: connectSessions,
+    },
+    { status: 200 },
+  );
+}
+
 /**
  * Encodes a settled FlyMy.AI execution as Vercel AI SDK UI Message Stream Protocol v1
  * (`x-vercel-ai-ui-message-stream: v1`), directly consumable by Next.js `useChat()`
  * across Vercel AI SDK v5.0.0+, v5.x, and v6.x.
  *
+ * Emits `{ type: "error", errorText }` when the execution status is `failed` or `cancelled`.
  * Note: the backend run API executes asynchronously and settles before chunks are framed here.
  */
 export function encodeVercelAISDKStream(
@@ -121,8 +170,42 @@ export function encodeVercelAISDKStream(
   prices?: ExecutionPriceResponse | null,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
-  const text = extractResultText(execution);
   const messageId = `flymy_${execution.id}`;
+
+  if (execution.status === "failed" || execution.status === "cancelled") {
+    const errorText =
+      execution.status === "cancelled"
+        ? "Agent execution was cancelled."
+        : "Agent execution failed.";
+    const events: unknown[] = [
+      { type: "start", messageId },
+      { type: "error", errorText },
+      ...(prices
+        ? [
+            {
+              type: "data-flymy-cost",
+              data: {
+                executionId: execution.id,
+                totalPriceUsd: prices.total_price,
+                billingSettled: prices.billing_settled,
+              },
+            },
+          ]
+        : []),
+      { type: "finish" },
+    ];
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const evt of events) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(evt)}\n\n`));
+        }
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+  }
+
+  const text = extractResultText(execution);
   const textPartId = `text_${execution.id}`;
 
   const events: unknown[] = [
@@ -176,12 +259,42 @@ function isJsonContentType(request: Request): boolean {
   return mediaType === "application/json" || mediaType.endsWith("+json");
 }
 
+function normalizeOrigin(raw: string | null | undefined): string | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin === "null" ? null : parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeAllowedOrigins(
+  allowedOrigins?: readonly (string | undefined | null)[],
+): Set<string> | null {
+  if (!allowedOrigins) {
+    return null;
+  }
+  const set = new Set<string>();
+  for (const item of allowedOrigins) {
+    const origin = normalizeOrigin(item);
+    if (origin) {
+      set.add(origin);
+    }
+  }
+  return set.size > 0 ? set : null;
+}
+
 function checkCsrfGuards(
   request: Request,
-  options: {
-    allowCrossSite?: boolean | undefined;
-    allowedOrigins?: readonly string[] | undefined;
-  },
+  allowCrossSite: boolean,
+  normalizedAllowedOrigins: Set<string> | null,
 ): Response | null {
   if (!isJsonContentType(request)) {
     return Response.json(
@@ -190,12 +303,12 @@ function checkCsrfGuards(
     );
   }
   const secFetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
-  if (!options.allowCrossSite && secFetchSite === "cross-site") {
+  if (!allowCrossSite && secFetchSite === "cross-site") {
     return Response.json({ error: "Cross-site requests are not allowed." }, { status: 403 });
   }
-  if (options.allowedOrigins && options.allowedOrigins.length > 0) {
-    const origin = request.headers.get("origin")?.trim();
-    if (!origin || !options.allowedOrigins.includes(origin)) {
+  if (normalizedAllowedOrigins) {
+    const origin = normalizeOrigin(request.headers.get("origin"));
+    if (!origin || !normalizedAllowedOrigins.has(origin)) {
       return Response.json({ error: "Origin is not allowed." }, { status: 403 });
     }
   }
@@ -233,12 +346,20 @@ function formatHandlerError(err: FlyMyAIError, exposeDetails: boolean): Response
   const safeStatus =
     err.status === 400 || err.status === 422
       ? 400
-      : err.status === 429
-        ? 429
-        : 502;
+      : err.status === 409
+        ? 409
+        : err.status === 429
+          ? 429
+          : 502;
+  const safeMessage =
+    safeStatus === 429
+      ? "Too many requests."
+      : safeStatus === 409
+        ? "Request conflict."
+        : "Upstream request failed.";
   return Response.json(
     {
-      error: safeStatus === 429 ? "Too many requests." : "Upstream request failed.",
+      error: safeMessage,
       request_id: err.requestId,
     },
     { status: safeStatus },
@@ -284,15 +405,17 @@ export interface NextAgentHandlerOptions {
     | ((request: Request, externalUserId: string) => Promise<NextResourceSetSelection | null> | NextResourceSetSelection | null)
     | undefined;
   /**
-   * Optional server-side hook invoked right before starting a run (for example to enforce
-   * per-tenant rate limits or cost caps). Returning a `Response` short-circuits the run.
+   * Optional server-side hook invoked BEFORE `autoConnectCheck` and run submission
+   * (for example to enforce per-tenant rate limits or cost caps across both connect sessions
+   * and agent runs). Returning a `Response` short-circuits the request.
    */
   beforeRun?:
     | ((ctx: NextBeforeRunContext) => Promise<Response | void> | Response | void)
     | undefined;
   /**
    * When true (default), checks customer OAuth access before running and returns
-   * hosted 15-minute connect-session URLs for any missing required active-version slots.
+   * hosted 15-minute connect-session URLs for any missing required active-version slots
+   * (including fallback from staged-release run 400 missing-slot errors).
    */
   autoConnectCheck?: boolean | undefined;
   /**
@@ -310,9 +433,10 @@ export interface NextAgentHandlerOptions {
    */
   allowCrossSite?: boolean | undefined;
   /**
-   * Optional exact `Origin` allowlist enforced on every request (for example `["https://app.example.com"]`).
+   * Optional `Origin` allowlist normalized via `new URL(o).origin` (trailing slashes and
+   * blank/undefined entries are handled safely).
    */
-  allowedOrigins?: readonly string[] | undefined;
+  allowedOrigins?: readonly (string | undefined | null)[] | undefined;
   /**
    * Default wait/polling options passed to `client.deployments.runAndWait`.
    */
@@ -325,10 +449,12 @@ export function createFlyMyAINextHandler(
   const autoConnectCheck = options.autoConnectCheck ?? true;
   const includePrices = options.includePrices ?? false;
   const exposeErrorDetails = options.exposeErrorDetails ?? false;
+  const allowCrossSite = options.allowCrossSite ?? false;
+  const normalizedAllowedOrigins = normalizeAllowedOrigins(options.allowedOrigins);
 
   return async (request: Request): Promise<Response> => {
     try {
-      const csrfError = checkCsrfGuards(request, options);
+      const csrfError = checkCsrfGuards(request, allowCrossSite, normalizedAllowedOrigins);
       if (csrfError) {
         return csrfError;
       }
@@ -348,6 +474,22 @@ export function createFlyMyAINextHandler(
         body["stream"] === true ||
         (request.headers.get("accept") ?? "").includes("text/event-stream");
 
+      const variables = options.mapVariables
+        ? options.mapVariables(body)
+        : body["variables"] &&
+            typeof body["variables"] === "object" &&
+            !Array.isArray(body["variables"])
+          ? (body["variables"] as Record<string, unknown>)
+          : body;
+
+      // Invoke beforeRun BEFORE autoConnectCheck so rate limits/quotas cover connect sessions too.
+      if (options.beforeRun) {
+        const shortCircuit = await options.beforeRun({ request, externalUserId, variables });
+        if (shortCircuit instanceof Response) {
+          return shortCircuit;
+        }
+      }
+
       if (autoConnectCheck) {
         const access = await options.client.deployments.access(options.deploymentId, {
           externalUserId,
@@ -366,42 +508,12 @@ export function createFlyMyAINextHandler(
               );
             }
           }
-          if (wantStream) {
-            return buildSseResponse([
-              { type: "start", messageId: `flymy_connect_${options.deploymentId}` },
-              {
-                type: "data-flymy-connect-required",
-                data: {
-                  missingSlots,
-                  connectSessions,
-                },
-              },
-              { type: "finish" },
-            ]);
-          }
-          return Response.json(
-            {
-              status: "connect_required",
-              missing_slots: missingSlots,
-              connect_sessions: connectSessions,
-            },
-            { status: 200 },
+          return buildConnectRequiredResponse(
+            options.deploymentId,
+            missingSlots,
+            connectSessions,
+            wantStream,
           );
-        }
-      }
-
-      const variables = options.mapVariables
-        ? options.mapVariables(body)
-        : body["variables"] &&
-            typeof body["variables"] === "object" &&
-            !Array.isArray(body["variables"])
-          ? (body["variables"] as Record<string, unknown>)
-          : body;
-
-      if (options.beforeRun) {
-        const shortCircuit = await options.beforeRun({ request, externalUserId, variables });
-        if (shortCircuit instanceof Response) {
-          return shortCircuit;
         }
       }
 
@@ -413,22 +525,53 @@ export function createFlyMyAINextHandler(
         externalUserId,
         request.headers.get("idempotency-key"),
       );
-      const execution = await options.client.deployments.runAndWait(
-        options.deploymentId,
-        {
-          external_user_id: externalUserId,
-          variables,
-          ...(resourceSet?.id ? { resource_set_id: resourceSet.id } : {}),
-          ...(resourceSet?.revision !== undefined
-            ? { resource_set_revision: resourceSet.revision }
-            : {}),
-        },
-        {
-          ...options.waitOptions,
-          idempotencyKey,
-          signal: request.signal,
-        },
-      );
+      let execution: AgentExecutionDetail;
+      try {
+        execution = await options.client.deployments.runAndWait(
+          options.deploymentId,
+          {
+            external_user_id: externalUserId,
+            variables,
+            ...(resourceSet?.id ? { resource_set_id: resourceSet.id } : {}),
+            ...(resourceSet?.revision !== undefined
+              ? { resource_set_revision: resourceSet.revision }
+              : {}),
+          },
+          {
+            ...options.waitOptions,
+            idempotencyKey,
+            signal: request.signal,
+          },
+        );
+      } catch (runErr) {
+        // Fallback for staged releases where `/access/` returned only candidate requirements:
+        // map active-version missing-slot 400 errors directly to a hosted connect session.
+        if (autoConnectCheck && runErr instanceof FlyMyAIError) {
+          const missingSlotName = extractMissingSlotFromRunError(runErr);
+          if (missingSlotName) {
+            const session = await options.client.deployments.connectSession(
+              options.deploymentId,
+              {
+                external_user_id: externalUserId,
+                slot: missingSlotName,
+              },
+            );
+            const fallbackSlot: MissingSlotInfo = {
+              slot: missingSlotName,
+              toolkitSlug: missingSlotName,
+              cardinality: "exactly_one",
+              hostedSetupSupported: true,
+            };
+            return buildConnectRequiredResponse(
+              options.deploymentId,
+              [fallbackSlot],
+              { [missingSlotName]: session },
+              wantStream,
+            );
+          }
+        }
+        throw runErr;
+      }
 
       let prices: ExecutionPriceResponse | null = null;
       if (includePrices) {
@@ -475,17 +618,19 @@ export interface NextConnectHandlerOptions {
   getExternalUserId: (request: Request) => Promise<string | null> | string | null;
   exposeErrorDetails?: boolean | undefined;
   allowCrossSite?: boolean | undefined;
-  allowedOrigins?: readonly string[] | undefined;
+  allowedOrigins?: readonly (string | undefined | null)[] | undefined;
 }
 
 export function createFlyMyAIConnectHandler(
   options: NextConnectHandlerOptions,
 ): (request: Request) => Promise<Response> {
   const exposeErrorDetails = options.exposeErrorDetails ?? false;
+  const allowCrossSite = options.allowCrossSite ?? false;
+  const normalizedAllowedOrigins = normalizeAllowedOrigins(options.allowedOrigins);
 
   return async (request: Request): Promise<Response> => {
     try {
-      const csrfError = checkCsrfGuards(request, options);
+      const csrfError = checkCsrfGuards(request, allowCrossSite, normalizedAllowedOrigins);
       if (csrfError) {
         return csrfError;
       }

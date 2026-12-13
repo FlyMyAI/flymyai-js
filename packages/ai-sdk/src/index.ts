@@ -11,7 +11,9 @@ export type {
   CustomInstantToolSpec,
   FlyMyAIInstantToolDefinition,
   InstantToolExecuteOptions,
+  InstantToolsOptions,
   JsonSchemaObject,
+  VercelAICompatibleSchema,
   VercelAISchema,
 } from "./instant-tools.js";
 export { getFlyMyAIGatewayConfig, parseFlyMyCostHeader } from "./gateway.js";

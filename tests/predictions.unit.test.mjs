@@ -177,11 +177,41 @@ test("predictions.stream and predict keep AbortSignal and timeoutMs active durin
   assert.deepEqual(got, [{ step: 1 }]);
   assert.equal(readerCancelled, true);
 
-  // Also verify timeoutMs aborts a stalled 200 SSE stream during predict().
-  const timeoutClient = new FlyMyAI({
+  // Verify shared Agents timeoutMs does NOT cut an active SSE prediction stream,
+  // while predictStreamIdleTimeoutMs resets per chunk and aborts when truly idle.
+  const longStreamClient = new FlyMyAI({
     apiKey: "fly-test-pred-key-123456",
     maxRetries: 0,
-    timeoutMs: 120,
+    timeoutMs: 100, // short Agents timeout must NOT kill prediction streams
+    predictTimeoutMs: 500,
+    predictStreamIdleTimeoutMs: 120,
+    fetch: async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(controller) {
+          for (let i = 1; i <= 3; i += 1) {
+            await new Promise((r) => setTimeout(r, 60));
+            controller.enqueue(encoder.encode(`data: {"chunk":${i}}\n\n`));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  // Total duration ~180ms > timeoutMs(100ms) and > predictStreamIdleTimeoutMs(120ms),
+  // but each chunk arrives in 60ms so idle timer resets and stream succeeds!
+  const lastChunk = await longStreamClient.predictions.predict({ prompt: "video" }, "flymyai/demo");
+  assert.deepEqual(lastChunk, { chunk: 3 });
+
+  // Stalled stream with predictStreamIdleTimeoutMs aborts cleanly with shouldRetry: false.
+  const idleClient = new FlyMyAI({
+    apiKey: "fly-test-pred-key-123456",
+    maxRetries: 0,
+    predictStreamIdleTimeoutMs: 110,
     fetch: async () => {
       const stream = new ReadableStream({
         start() {
@@ -195,8 +225,8 @@ test("predictions.stream and predict keep AbortSignal and timeoutMs active durin
     },
   });
   await assert.rejects(
-    () => timeoutClient.predictions.predict({ prompt: "hang" }, "flymyai/demo"),
-    FlyMyAITimeoutError,
+    () => idleClient.predictions.predict({ prompt: "hang" }, "flymyai/demo"),
+    (err) => err instanceof FlyMyAITimeoutError && err.shouldRetry === false,
   );
 });
 
@@ -329,7 +359,7 @@ test("predictions.predictAsync polls 425 pending until 200 and openApiSchema par
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (u.endsWith("/openapi-schema")) {
+      if (u.endsWith("/openapi.json")) {
         return new Response(JSON.stringify({ openapi_schema: { openapi: "3.1.0" } }), {
           status: 200,
           headers: { "content-type": "application/json" },
