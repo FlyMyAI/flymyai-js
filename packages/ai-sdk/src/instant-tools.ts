@@ -77,7 +77,7 @@ function normalizeExecuteOptions(options?: InstantToolExecuteOptions): RequestOp
 }
 
 /**
- * Portable tool definition compatible with Vercel AI SDK (v4, v5, v6) and eve tools.
+ * Portable tool definition compatible with Vercel AI SDK (v4, v5, v6).
  * Both `inputSchema` (AI SDK v5/v6) and `parameters` (AI SDK v4) carry a
  * `Symbol.for("vercel.ai.schema")`-tagged schema accepted directly by `generateText` / `streamText`.
  */
