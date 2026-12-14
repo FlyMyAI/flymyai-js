@@ -1,7 +1,7 @@
 {
   "name": "@flymyai/ai-sdk",
   "version": "0.1.0",
-  "description": "Vercel AI SDK and Next.js App Router adapters for FlyMy.AI Instant MCP tools and Embedded Multi-Tenant Deployments, plus Model Gateway pass-through helpers.",
+  "description": "Vercel AI SDK and Next.js App Router adapters for FlyMy.AI Instant MCP tools and Embedded Multi-Tenant Deployments, plus 0%-markup Model Gateway pass-through helpers.",
   "type": "module",
   "license": "MIT",
   "repository": {

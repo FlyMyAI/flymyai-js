@@ -1,6 +1,6 @@
 # `@flymyai/ai-sdk`
 
-Vercel AI SDK adapters (`flymyaiInstantTools` for v4, v5, and v6; `createFlyMyAINextHandler` for Next.js App Router + AI SDK v5/v6 `useChat`) and Model Gateway pass-through config (`getFlyMyAIGatewayConfig`) for FlyMy.AI.
+Vercel AI SDK adapters (`flymyaiInstantTools` for v4, v5, and v6; `createFlyMyAINextHandler` for Next.js App Router + AI SDK v5/v6 `useChat`) and 0%-markup Model Gateway pass-through config (`getFlyMyAIGatewayConfig`) for FlyMy.AI.
 Depends only on `@flymyai/sdk` (as a peer dependency), with zero third-party runtime dependencies.
 
 ## Installation
@@ -103,7 +103,7 @@ Built-in protections on `createFlyMyAINextHandler` and `createFlyMyAIConnectHand
 - **Auto OAuth connect check**: inspects `connection_required` on active-version slots only (with fallback from staged-release run `400` errors) and returns hosted connect-session URLs (as JSON or as a Vercel AI SDK UI Stream v1 `data-flymy-connect-required` frame when streaming).
 - **UI Message Stream v1 (AI SDK v5/v6)**: streams automatically for `useChat` requests, `stream: true`, or `Accept: text/event-stream`. Note that the current backend run API completes via polling before the UI stream emits chunks.
 
-## 3. Model Gateway Pass-Through
+## 3. 0%-Markup Model Gateway Pass-Through
 
 ```ts
 import { createAnthropic } from "@ai-sdk/anthropic";

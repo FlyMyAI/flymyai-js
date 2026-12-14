@@ -18,7 +18,7 @@ const ENDPOINT_ID_PATTERN = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/;
 
 /**
  * Returns drop-in `baseURL` and `apiKey` for official `@ai-sdk/openai`, `@ai-sdk/anthropic`,
- * `@ai-sdk/google`, or provider SDK clients routed through the FlyMy.AI Model Gateway (pass-through).
+ * `@ai-sdk/google`, or provider SDK clients routed through the FlyMy.AI Model Gateway at 0% markup.
  *
  * The `baseURL` ends where the provider SDK appends its own path, so the final request lands on the
  * gateway route for that protocol:
