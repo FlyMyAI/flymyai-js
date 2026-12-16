@@ -11,7 +11,7 @@
     "typecheck:workspaces": "tsc -b --noEmit packages/sdk packages/ai-sdk && tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext --skipLibCheck tests/typecheck-ai-sdk.ts",
     "lint:workspaces": "node scripts/lint.mjs",
     "test:legacy": "jest",
-    "test:unit": "node --test tests/sdk.unit.test.mjs tests/predictions.unit.test.mjs tests/ai-sdk.unit.test.mjs",
+    "test:unit": "node --test tests/sdk.unit.test.mjs tests/predictions.unit.test.mjs tests/ai-sdk.unit.test.mjs tests/sandboxes.unit.test.mjs",
     "test:contract": "node --test tests/contract.openapi.test.mjs tests/negative-control.test.mjs",
     "test:perf": "node --test tests/perf.overhead.test.mjs",
     "test:workspaces": "npm run build:workspaces && npm run typecheck:workspaces && npm run lint:workspaces && npm run test:unit && npm run test:contract && npm run test:perf",

@@ -35,3 +35,8 @@ export type {
   NextConnectHandlerOptions,
   NextResourceSetSelection,
 } from "./next.js";
+export { flymyaiSandboxTools } from "./sandbox-tools.js";
+export type {
+  FlyMyAISandboxToolDefinition,
+  SandboxToolsOptions,
+} from "./sandbox-tools.js";

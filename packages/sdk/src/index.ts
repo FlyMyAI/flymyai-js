@@ -9,6 +9,23 @@ export {
   ToolsResource,
 } from "./client.js";
 export { DEFAULT_PREDICT_BASE_URL, PredictionsResource } from "./predictions.js";
+export { FlyMySandbox, SandboxesResource } from "./sandboxes.js";
+export type {
+  CreateSandboxInput,
+  RunCommandOptions,
+  SandboxActionName,
+  SandboxAppScope,
+  SandboxCommandResult,
+  SandboxConnectResult,
+  SandboxDesktopResult,
+  SandboxFileResult,
+  SandboxResizeInput,
+  SandboxResizeResult,
+  SandboxSizeTier,
+  SandboxSnapshotResult,
+  SandboxSummary,
+  SandboxWaitOptions,
+} from "./sandboxes.js";
 export { parseJsonSseStream } from "./sse.js";
 export {
   FlyMyAIApprovalRequiredError,
