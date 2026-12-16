@@ -10,6 +10,14 @@ export interface JsonSchemaObject {
   additionalProperties?: boolean;
 }
 
+export type VercelAISchemaValidationResult<TInput> =
+  | { readonly success: true; readonly value: TInput }
+  | { readonly success: false; readonly error: Error };
+
+export type VercelAISchemaValidator<TInput = Record<string, unknown>> = (
+  value: unknown,
+) => VercelAISchemaValidationResult<TInput>;
+
 /**
  * Runtime schema wrapper recognized natively by Vercel AI SDK `asSchema()` across v4, v5, and v6
  * without requiring `ai` or `zod` as runtime dependencies.
@@ -19,30 +27,30 @@ export interface VercelAISchema<TInput = Record<string, unknown>> {
   readonly [VERCEL_AI_VALIDATOR_SYMBOL]: true;
   readonly _type?: TInput | undefined;
   readonly jsonSchema: JsonSchemaObject;
-  readonly validate: undefined;
+  readonly validate?: VercelAISchemaValidator<TInput> | undefined;
 }
 
 /**
- * Compatibility alias for `inputSchema` / `parameters` on `FlyMyAIInstantToolDefinition`.
- * Vercel AI SDK v5/v6 `FlexibleSchema` keys `Schema<T>` on an unexported unique symbol in
- * `@ai-sdk/provider-utils`; this alias allows `generateText({ tools: flymyaiInstantTools(...) })`
- * to compile cleanly under `tsc --noEmit --strict` across ai v4, v5, and v6 with zero runtime
- * dependency on `ai`, while `rawSchema` and `execute` remain strictly typed.
+ * Compatibility alias for `inputSchema` / `parameters` on FlyMy.AI tool definitions.
+ * Maps directly to the consuming Vercel AI SDK's `Schema<TInput>` (from `ai.jsonSchema<TInput>`)
+ * so strict TypeScript preserves exact input types across AI SDK v4, v5, and v6 without collapsing to `any`.
  */
-export type VercelAICompatibleSchema<TInput = Record<string, unknown>> =
-  // flymyai-ai-schema-compat
-  VercelAISchema<TInput> & any; // flymyai-ai-schema-compat
+export type VercelAICompatibleSchema<TInput = Record<string, unknown>> = ReturnType<
+  typeof import("ai").jsonSchema<TInput>
+>;
 
 export function toVercelAISchema<TInput = Record<string, unknown>>(
   jsonSchema: JsonSchemaObject,
+  validate?: VercelAISchemaValidator<TInput>,
 ): VercelAICompatibleSchema<TInput> {
-  return {
+  const schema: VercelAISchema<TInput> = {
     [VERCEL_AI_SCHEMA_SYMBOL]: true,
     [VERCEL_AI_VALIDATOR_SYMBOL]: true,
     _type: undefined,
     jsonSchema,
-    validate: undefined,
+    validate,
   };
+  return schema as unknown as VercelAICompatibleSchema<TInput>;
 }
 
 /**
@@ -91,7 +99,10 @@ export interface FlyMyAIInstantToolDefinition<
   readonly rawSchema: JsonSchemaObject;
   readonly inputSchema: VercelAICompatibleSchema<TInput>;
   readonly parameters: VercelAICompatibleSchema<TInput>;
-  execute(input: TInput, options?: InstantToolExecuteOptions): Promise<CustomToolCallResponse>;
+  readonly execute: (
+    input: TInput,
+    options?: InstantToolExecuteOptions,
+  ) => Promise<CustomToolCallResponse>;
 }
 
 export type BuiltinInstantToolKey =

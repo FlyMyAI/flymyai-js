@@ -4,7 +4,11 @@
  */
 
 export const MAX_RETRY_AFTER_MS = 120_000;
-const FINAL_CONFLICT_CODES = new Set<string>(["idempotency_key_reused", "tool_outcome_unknown"]);
+const FINAL_CONFLICT_CODES = new Set<string>([
+  "idempotency_key_reused",
+  "tool_outcome_unknown",
+  "call_outcome_unknown",
+]);
 
 export interface FlyMyAIErrorOptions {
   status?: number | undefined;
@@ -265,18 +269,24 @@ function extractMessageFromBody(body: unknown, fallback: string): { message: str
 }
 
 function classifyShouldRetry(status: number, body: unknown, headers: Headers): boolean {
-  const headerDecision = parseShouldRetryHeader(headers.get("x-should-retry"));
-  if (headerDecision !== undefined) {
-    return headerDecision;
-  }
   if (body && typeof body === "object") {
     const rec = body as Record<string, unknown>;
-    if (rec["retry_safe"] === false) {
+    const details = rec["details"];
+    if (
+      rec["retry_safe"] === false ||
+      (details !== null &&
+        typeof details === "object" &&
+        (details as Record<string, unknown>)["retry_safe"] === false)
+    ) {
       return false;
     }
     if (typeof rec["code"] === "string" && FINAL_CONFLICT_CODES.has(rec["code"])) {
       return false;
     }
+  }
+  const headerDecision = parseShouldRetryHeader(headers.get("x-should-retry"));
+  if (headerDecision !== undefined) {
+    return headerDecision;
   }
   return status === 408 || status === 409 || status === 429 || (status >= 500 && status <= 599);
 }

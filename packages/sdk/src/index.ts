@@ -9,6 +9,33 @@ export {
   ToolsResource,
 } from "./client.js";
 export { DEFAULT_PREDICT_BASE_URL, PredictionsResource } from "./predictions.js";
+export { FlyMySandbox, SandboxesResource } from "./sandboxes.js";
+export type {
+  CreateSandboxInput,
+  RunCommandOptions,
+  SandboxActionMap,
+  SandboxActionName,
+  SandboxAppScope,
+  SandboxCommandResult,
+  SandboxConnectResult,
+  SandboxDesktopResult,
+  SandboxFileResult,
+  SandboxListResult,
+  SandboxReadFileWireResult,
+  SandboxResizeInput,
+  SandboxResizeResult,
+  SandboxResumeResult,
+  SandboxRevokeResult,
+  SandboxSizeTier,
+  SandboxSleepResult,
+  SandboxSnapshotDeleteResult,
+  SandboxSnapshotListResult,
+  SandboxSnapshotRestoreResult,
+  SandboxSnapshotResult,
+  SandboxSummary,
+  SandboxWaitOptions,
+  SandboxWriteFileResult,
+} from "./sandboxes.js";
 export { parseJsonSseStream } from "./sse.js";
 export {
   FlyMyAIApprovalRequiredError,

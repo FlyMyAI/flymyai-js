@@ -43,7 +43,13 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "@flymyai/sdk": "^0.1.0"
+    "@flymyai/sdk": "^0.1.0",
+    "ai": ">=4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "ai": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@flymyai/sdk": "0.1.0",

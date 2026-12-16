@@ -1,6 +1,7 @@
 import {
   FlyMyAIError,
   FlyMyAITimeoutError,
+  FlyMyAIValidationError,
   MAX_RETRY_AFTER_MS,
   createErrorFromResponse,
   redactSecrets,
@@ -39,6 +40,8 @@ export interface HttpRequestSpec {
   body?: unknown;
   formData?: FormData | undefined;
   requireIdempotencyKey?: boolean | undefined;
+  /** Explicit override allowing retries for idempotent read-only POST endpoints. */
+  retryable?: boolean | undefined;
   options?: RequestOptions | undefined;
 }
 
@@ -134,9 +137,24 @@ export class HttpTransport {
       throw new FlyMyAIError("Global fetch is unavailable; pass a custom fetch implementation.");
     }
     this.#fetchImpl = fetchFn;
-    this.#maxRetries = Math.max(0, options.maxRetries ?? 2);
-    this.#retryBaseDelayMs = Math.max(10, options.retryBaseDelayMs ?? 300);
-    this.#retryMaxDelayMs = Math.max(this.#retryBaseDelayMs, options.retryMaxDelayMs ?? 8000);
+    const maxRetries = options.maxRetries ?? 2;
+    if (typeof maxRetries !== "number" || !Number.isFinite(maxRetries) || !Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 20) {
+      throw new FlyMyAIValidationError("Invalid maxRetries: expected an integer between 0 and 20.");
+    }
+    const retryBaseDelayMs = options.retryBaseDelayMs ?? 300;
+    if (typeof retryBaseDelayMs !== "number" || !Number.isFinite(retryBaseDelayMs) || retryBaseDelayMs < 0 || retryBaseDelayMs > 60_000) {
+      throw new FlyMyAIValidationError("Invalid retryBaseDelayMs: expected a finite number between 0 and 60000 ms.");
+    }
+    const clampedBaseDelayMs = Math.max(10, Math.trunc(retryBaseDelayMs));
+    const retryMaxDelayMs = options.retryMaxDelayMs ?? 8000;
+    if (typeof retryMaxDelayMs !== "number" || !Number.isFinite(retryMaxDelayMs) || retryMaxDelayMs < 0 || retryMaxDelayMs > MAX_RETRY_AFTER_MS) {
+      throw new FlyMyAIValidationError(
+        `Invalid retryMaxDelayMs: expected a finite number between 0 and ${MAX_RETRY_AFTER_MS} ms.`,
+      );
+    }
+    this.#maxRetries = maxRetries;
+    this.#retryBaseDelayMs = clampedBaseDelayMs;
+    this.#retryMaxDelayMs = Math.max(clampedBaseDelayMs, Math.trunc(retryMaxDelayMs));
     this.#defaultTimeoutMs = validateTimeoutMs(options.timeoutMs, 60_000, "timeoutMs");
     this.#userAgent = options.userAgent ?? `@flymyai/sdk/${SDK_VERSION}`;
   }
@@ -145,38 +163,74 @@ export class HttpTransport {
     const url = buildUrl(this.baseUrl, spec.path, spec.query);
     const opts = spec.options;
     const timeoutMs = validateTimeoutMs(opts?.timeoutMs, this.#defaultTimeoutMs, "timeoutMs");
+
+    // Snapshot caller headers once before the retry loop and resolve Idempotency-Key unambiguously.
+    const snapshotHeaders: Array<[string, string]> = [];
+    let headerIdempotencyKey: string | undefined;
+    if (opts?.headers) {
+      for (const [k, v] of Object.entries(opts.headers)) {
+        if (k.toLowerCase() === "idempotency-key") {
+          if (headerIdempotencyKey !== undefined) {
+            throw new FlyMyAIValidationError("Duplicate Idempotency-Key headers are not allowed.");
+          }
+          headerIdempotencyKey = v;
+        } else {
+          snapshotHeaders.push([k, v]);
+        }
+      }
+    }
+
+    if (opts?.idempotencyKey !== undefined && headerIdempotencyKey !== undefined) {
+      throw new FlyMyAIValidationError(
+        "Specify Idempotency-Key via options.idempotencyKey or headers, not both.",
+      );
+    }
+
+    const explicitKey =
+      opts?.idempotencyKey !== undefined ? opts.idempotencyKey : headerIdempotencyKey;
     const idempotencyKey =
-      opts?.idempotencyKey ?? (spec.requireIdempotencyKey ? generateIdempotencyKey() : undefined);
+      explicitKey !== undefined
+        ? explicitKey
+        : spec.requireIdempotencyKey
+          ? generateIdempotencyKey()
+          : undefined;
 
     if (idempotencyKey !== undefined && !/^[\x21-\x7e]{1,255}$/.test(idempotencyKey)) {
-      throw new FlyMyAIError("Idempotency-Key must be non-blank printable ASCII (1-255 chars).", {
-        idempotencyKey,
-      });
+      throw new FlyMyAIValidationError(
+        "Idempotency-Key must be non-blank printable ASCII (1-255 chars).",
+        { idempotencyKey },
+      );
+    }
+
+    // Serialize JSON payload once before entering the retry loop so caller mutations cannot alter retries.
+    let serializedBody: BodyInit | undefined;
+    let isJsonBody = false;
+    if (spec.formData !== undefined) {
+      serializedBody = spec.formData;
+    } else if (spec.body !== undefined) {
+      serializedBody = JSON.stringify(spec.body);
+      isJsonBody = true;
     }
 
     const canRetryMethod =
-      spec.method === "GET" || spec.method === "DELETE" || idempotencyKey !== undefined;
+      spec.method === "GET" ||
+      spec.method === "DELETE" ||
+      idempotencyKey !== undefined ||
+      spec.retryable === true;
 
     for (let attempt = 0; ; attempt += 1) {
       const headers = new Headers();
       headers.set("Accept", "application/json");
       headers.set("X-API-KEY", this.#apiKey);
       headers.set("User-Agent", this.#userAgent);
+      for (const [k, v] of snapshotHeaders) {
+        headers.set(k, v);
+      }
       if (idempotencyKey !== undefined) {
         headers.set("Idempotency-Key", idempotencyKey);
       }
-      if (opts?.headers) {
-        for (const [k, v] of Object.entries(opts.headers)) {
-          headers.set(k, v);
-        }
-      }
-
-      let bodyInit: BodyInit | undefined;
-      if (spec.formData !== undefined) {
-        bodyInit = spec.formData;
-      } else if (spec.body !== undefined) {
+      if (isJsonBody) {
         headers.set("Content-Type", "application/json");
-        bodyInit = JSON.stringify(spec.body);
       }
 
       const controller = new AbortController();
@@ -202,6 +256,8 @@ export class HttpTransport {
       }
 
       let got2xxHeaders = false;
+      let non2xxStatus: number | undefined;
+      let non2xxHeaders: Headers | undefined;
       try {
         const init: RequestInit = {
           method: spec.method,
@@ -209,8 +265,8 @@ export class HttpTransport {
           redirect: "error",
           signal: controller.signal,
         };
-        if (bodyInit !== undefined) {
-          init.body = bodyInit;
+        if (serializedBody !== undefined) {
+          init.body = serializedBody;
         }
 
         const response = await this.#fetchImpl(url, init);
@@ -219,6 +275,10 @@ export class HttpTransport {
         }
 
         got2xxHeaders = response.ok;
+        if (!response.ok) {
+          non2xxStatus = response.status;
+          non2xxHeaders = response.headers;
+        }
         const contentType = response.headers.get("content-type") ?? "";
         let parsedBody: unknown;
         if (contentType.includes("application/json")) {
@@ -259,6 +319,29 @@ export class HttpTransport {
       } catch (rawErr) {
         if (opts?.signal?.aborted) {
           throw rawErr;
+        }
+        // Preserve server status and x-should-retry header when a non-2xx error body read fails.
+        if (non2xxStatus !== undefined && non2xxHeaders !== undefined && !(rawErr instanceof FlyMyAIError)) {
+          const headerErr = createErrorFromResponse(
+            non2xxStatus,
+            null,
+            non2xxHeaders,
+            this.#apiKey,
+            { idempotencyKey },
+          );
+          if (attempt < this.#maxRetries && canRetryMethod && headerErr.shouldRetry === true) {
+            clearTimeout(timeoutTimer);
+            opts?.signal?.removeEventListener("abort", onExternalAbort);
+            const delay = computeBackoffMs(
+              attempt,
+              this.#retryBaseDelayMs,
+              this.#retryMaxDelayMs,
+              headerErr.retryAfterMs,
+            );
+            await sleep(delay, opts?.signal);
+            continue;
+          }
+          throw headerErr;
         }
         const err = timedOut
           ? new FlyMyAITimeoutError(`Request to ${spec.path} timed out after ${timeoutMs} ms`, {

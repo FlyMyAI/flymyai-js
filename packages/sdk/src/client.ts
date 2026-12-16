@@ -5,6 +5,7 @@ import {
 } from "./errors.js";
 import { HttpTransport, generateIdempotencyKey, validateTimeoutMs } from "./http.js";
 import { PredictionsResource } from "./predictions.js";
+import { SandboxesResource } from "./sandboxes.js";
 import type {
   AgentDeployment,
   AgentExecutionDetail,
@@ -597,6 +598,7 @@ export class FlyMyAI {
   readonly models: ModelsResource;
   readonly predictions: PredictionsResource;
   readonly files: FilesResource;
+  readonly sandboxes: SandboxesResource;
   #http: HttpTransport;
 
   constructor(options: FlyMyAIClientOptions) {
@@ -612,6 +614,7 @@ export class FlyMyAI {
     this.predictions = new PredictionsResource(options, this.gatewayBaseUrl);
     this.predictBaseUrl = this.predictions.baseUrl;
     this.files = new FilesResource(this.#http);
+    this.sandboxes = new SandboxesResource(this.#http);
   }
 
   me(params?: { authOnly?: boolean }, options?: RequestOptions): Promise<Record<string, unknown>> {
