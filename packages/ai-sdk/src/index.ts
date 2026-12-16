@@ -15,6 +15,8 @@ export type {
   JsonSchemaObject,
   VercelAICompatibleSchema,
   VercelAISchema,
+  VercelAISchemaValidationResult,
+  VercelAISchemaValidator,
 } from "./instant-tools.js";
 export { getFlyMyAIGatewayConfig, parseFlyMyCostHeader } from "./gateway.js";
 export type {
@@ -38,5 +40,6 @@ export type {
 export { flymyaiSandboxTools } from "./sandbox-tools.js";
 export type {
   FlyMyAISandboxToolDefinition,
+  SandboxIdempotencyContext,
   SandboxToolsOptions,
 } from "./sandbox-tools.js";

@@ -10,6 +10,9 @@ import {
   toVercelAISchema,
 } from "../packages/ai-sdk/dist/index.js";
 
+type IsAny<T> = 0 extends 1 & T ? true : false;
+type AssertFalse<T extends false> = T;
+
 export async function verifyAiSdkTypes(
   model: Parameters<typeof generateText>[0]["model"],
 ): Promise<void> {
@@ -30,7 +33,34 @@ export async function verifyAiSdkTypes(
     resource: "workspace.tool",
     defaultFluidMaxRamGb: 16,
     autoResizeOnOOM: true,
+    runId: "run-typecheck-1",
   });
+
+  // P2-09: inputSchema and parameters must NEVER collapse to `any`.
+  const _notAnySandboxInput: AssertFalse<IsAny<typeof sandboxTools.sandbox_run_command.inputSchema>> = false;
+  const _notAnySandboxParams: AssertFalse<IsAny<typeof sandboxTools.sandbox_run_command.parameters>> = false;
+  const _notAnyInstantInput: AssertFalse<IsAny<typeof tools.keenable_search.inputSchema>> = false;
+  void _notAnySandboxInput;
+  void _notAnySandboxParams;
+  void _notAnyInstantInput;
+
+  // P2-10: Concrete return types on AI tools and typed SandboxActionMap on callAction().
+  const createdSummary = await sandboxTools.sandbox_create.execute({ size: "small" });
+  const _leaseId: string = createdSummary.sandbox;
+  const cmdOut = await sandboxTools.sandbox_run_command.execute({
+    sandbox: _leaseId,
+    command: "echo hi",
+  });
+  const _exitCode: number | null | undefined = cmdOut.exitCode;
+  void _exitCode;
+
+  // @ts-expect-error callAction no longer accepts arbitrary unconstrained generic result types
+  const _badGeneric = flymy.sandboxes.callAction<number>("sandbox_list", {
+    app: "acme/data-studio",
+    resource: "workspace.tool",
+  });
+  void _badGeneric;
+
   const customSchema = toVercelAISchema<{ query: string }>({
     type: "object",
     properties: { query: { type: "string" } },

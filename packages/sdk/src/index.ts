@@ -13,18 +13,28 @@ export { FlyMySandbox, SandboxesResource } from "./sandboxes.js";
 export type {
   CreateSandboxInput,
   RunCommandOptions,
+  SandboxActionMap,
   SandboxActionName,
   SandboxAppScope,
   SandboxCommandResult,
   SandboxConnectResult,
   SandboxDesktopResult,
   SandboxFileResult,
+  SandboxListResult,
+  SandboxReadFileWireResult,
   SandboxResizeInput,
   SandboxResizeResult,
+  SandboxResumeResult,
+  SandboxRevokeResult,
   SandboxSizeTier,
+  SandboxSleepResult,
+  SandboxSnapshotDeleteResult,
+  SandboxSnapshotListResult,
+  SandboxSnapshotRestoreResult,
   SandboxSnapshotResult,
   SandboxSummary,
   SandboxWaitOptions,
+  SandboxWriteFileResult,
 } from "./sandboxes.js";
 export { parseJsonSseStream } from "./sse.js";
 export {
